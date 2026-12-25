@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-A standalone, zero-dependency **2D Tactical Replay & Blueprint System** for **SWAT 4** — supporting Vanilla 1.1, The Stetchkov Syndicate (TSS), SEF, FR / FR-BFHLR, FRTE / FRTE2, and SAS Mod across **Single-Player Career**, **Multiplayer CO-OP (PVE)**, and **Multiplayer PVP**.
+A standalone, zero-dependency **2D Tactical Replay & Blueprint System** for **SWAT 4** — supporting Vanilla 1.1, The Stetchkov Syndicate (TSS), SEF and its derivative mods, SSF, SAS, and more across **Single-Player Career**, **Multiplayer CO-OP (PVE)**, and **Multiplayer PVP**.
 
 - **Live Public Beta Demo**: [https://swat4.cn/en/replay](https://swat4.cn/en/replay)
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md) ([简体中文](CHANGELOG.zh-CN.md))
