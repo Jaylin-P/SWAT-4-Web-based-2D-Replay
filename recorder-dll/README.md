@@ -8,7 +8,7 @@ Using Unreal Engine 2 runtime reflection, it captures complete round telemetry d
 
 ## Key Features
 
-- **Universal Mod & Edition Support**: Automatically resolves UE2 offsets via reflection across Vanilla 1.0/1.1, The Stetchkov Syndicate (TSS), MarkMod, AMMod, SEF, FR / FR-BFHLR, FRTE / FRTE2, and SAS Mod.
+- **Universal Mod & Edition Support**: Automatically resolves UE2 offsets via reflection across Vanilla 1.0/1.1, The Stetchkov Syndicate (TSS), SEF and its derivative mods, SSF, SAS, and more.
 - **Dedicated Server, Listen Server & Single-Player Career**: Records `NM_DedicatedServer`, `NM_ListenServer`, and `NM_Standalone`; automatically sleeps when joining a remote server as a client (`NM_Client`).
 - **Crash-Safe Architecture**: Every memory read is guarded by `IsValidPtr` + VEH/SEH exception handling with an automatic circuit breaker (`health.json` watchdog). Main game thread performs zero disk I/O; finished rounds are written atomically by a background worker thread with retention pruning.
 - **Full Tactical Telemetry (32 Hz)**:
