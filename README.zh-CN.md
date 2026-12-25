@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-一套完全独立、零第三方运行库依赖的 **SWAT 4（霹雳小组 4）2D 战术回放与地图蓝图系统**，全面支持原版 1.1、资料片 TSS、SEF、FR / FR-BFHLR、FRTE / FRTE2 与 SAS Mod，覆盖 **单机生涯、多人 CO-OP（PVE）与多人 PVP** 模式。
+一套完全独立、零第三方运行库依赖的 **SWAT 4（霹雳小组 4）2D 战术回放与地图蓝图系统**，全面支持原版 1.1、资料片 TSS、SEF 及其衍生模组、SSF、SAS 等模组，覆盖 **单机生涯、多人 CO-OP（PVE）与多人 PVP** 模式。
 
 - **在线公测体验**：[https://swat4.cn/replay](https://swat4.cn/replay)（英文版：[https://swat4.cn/en/replay](https://swat4.cn/en/replay)）
 - **更新日志**：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md)（[English](CHANGELOG.md)）
