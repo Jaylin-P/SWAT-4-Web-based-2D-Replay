@@ -1,0 +1,33 @@
+# Build artifacts & compiled binaries (publish DLLs via GitHub Releases)
+*.dll
+*.exe
+*.lib
+*.obj
+*.exp
+*.pdb
+*.o
+tools/
+
+# Runtime data & local secrets
+replay-hub/data/
+replay-hub/config.hub.json
+replay-hub/config.uploader.json
+replay-hub/uploader_state.json
+*.db
+*.db-wal
+*.db-shm
+*.replay.json
+*.replay.json.gz
+*.scan.json
+*.scan.json.gz
+*.log
+Replays/
+ReplayLogs/
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
