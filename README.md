@@ -95,6 +95,12 @@ powershell -ExecutionPolicy Bypass -File scanner-dll/src/build.ps1
 
 ---
 
+## Feedback & Support
+
+If you encounter any issues or bugs, please send feedback to [support@swat4.cn](mailto:support@swat4.cn) — and please attach any supporting files (such as screenshots, `.replay.json(.gz)` / `.scan.json` files, logs, or reproduction steps) if available.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).
