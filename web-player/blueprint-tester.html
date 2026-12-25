@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SWAT4 Blueprint Tester &amp; Batch QA</title>
+<style>
+  :root {
+    --bg: #080d14;
+    --panel: #0e1622;
+    --panel2: #131e2e;
+    --border: #223247;
+    --border-hi: #3a5678;
+    --text: #e2ecf8;
+    --muted: #839ab5;
+    --accent: #3b9eff;
+    --cyan: #26e8c8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    user-select: none;
+  }
+  .bt-app {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100vh;
+    overflow: hidden;
+  }
+  /* Top bar */
+  .bt-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+    z-index: 20;
+  }
+  .bt-brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.2px;
+  }
+  .bt-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(38, 232, 200, 0.14);
+    color: var(--cyan);
+    border: 1px solid rgba(38, 232, 200, 0.35);
+  }
+  .bt-map-badge {
+    font-size: 12px;
+    color: #b7d3f2;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-family: Consolas, monospace;
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bt-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .bt-btn {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: 0.12s;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .bt-btn:hover { border-color: var(--border-hi); background: #1a293d; }
+  .bt-btn.active {
+    background: rgba(59, 158, 255, 0.22);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .bt-btn.primary {
+    background: rgba(38, 232, 200, 0.18);
+    border-color: rgba(38, 232, 200, 0.5);
+    color: #c8fff4;
+  }
+  .bt-btn.primary:hover { background: rgba(38, 232, 200, 0.28); }
+  .bt-btn.ok {
+    background: rgba(52, 211, 153, 0.18);
+    border-color: rgba(52, 211, 153, 0.5);
+    color: #bbf7d0;
+  }
+  .bt-btn.warn {
+    background: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fecaca;
+  }
+  .bt-btn.sm { padding: 3px 8px; font-size: 11px; }
+  .bt-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .bt-sep { width: 1px; height: 20px; background: var(--border); margin: 0 2px; }
+  .bt-lang-switch {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    overflow: hidden;
+    background: #0a111c;
+  }
+  .bt-lang-btn {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .bt-lang-btn.active {
+    background: rgba(59, 158, 255, 0.25);
+    color: #fff;
+  }
+
+  /* Main layout */
+  .bt-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    position: relative;
+  }
+  /* Left map queue sidebar */
+  .bt-left {
+    width: 285px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex-shrink: 0;
+  }
+  .bt-left-hdr {
+    padding: 9px 11px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .bt-left-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .bt-left-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #d6e6f8;
+  }
+  .bt-search {
+    width: 100%;
+    background: #09101a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-size: 12px;
+    outline: none;
+  }
+  .bt-search:focus { border-color: var(--accent); }
+  .bt-filter-tabs {
+    display: flex;
+    gap: 4px;
+  }
+  .bt-ftab {
+    flex: 1;
+    background: #0b1320;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 3px 4px;
+    font-size: 11px;
+    cursor: pointer;
+    text-align: center;
+  }
+  .bt-ftab.active {
+    background: rgba(59, 158, 255, 0.22);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .bt-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bt-empty-list {
+    padding: 20px 10px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.7;
+  }
+  .bt-card {
+    background: rgba(19, 30, 46, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 9px;
+    cursor: pointer;
+    transition: 0.12s;
+    text-align: left;
+    width: 100%;
+    color: inherit;
+    font-family: inherit;
+  }
+  .bt-card:hover { border-color: var(--border-hi); background: #19283c; }
+  .bt-card.active {
+    border-color: var(--cyan);
+    background: rgba(20, 56, 62, 0.45);
+    box-shadow: 0 0 0 1px rgba(38, 232, 200, 0.3);
+  }
+  .bt-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+  .bt-card-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #f0f7ff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bt-card-meta {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: Consolas, monospace;
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .bt-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+  .bt-badge.pass { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.4); }
+  .bt-badge.fail { background: rgba(248, 113, 113, 0.2); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.45); }
+  .bt-badge.warn { background: rgba(251, 191, 36, 0.18); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.4); }
+  .bt-badge.err { background: rgba(248, 113, 113, 0.28); color: #fecaca; border: 1px solid rgba(248, 113, 113, 0.6); }
+  .bt-left-foot {
+    padding: 8px 10px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: #0b121d;
+  }
+  .bt-foot-stats {
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+  }
+
+  /* Center canvas stage */
+  .bt-stage {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background: #070b11;
+    min-width: 0;
+  }
+  #btCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: grab;
+  }
+  #btCanvas.panning { cursor: grabbing; }
+  #btCanvas.measuring { cursor: crosshair; }
+
+  /* Floating floor bar */
+  .bt-floor-bar {
+    position: absolute;
+    top: 10px;
+    left: 12px;
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    z-index: 10;
+  }
+  .bt-floor-btn {
+    background: rgba(14, 22, 34, 0.9);
+    color: #c7dbf2;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+  .bt-floor-btn:hover { border-color: var(--border-hi); }
+  .bt-floor-btn.active {
+    background: rgba(59, 158, 255, 0.28);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  /* Floating status chip */
+  .bt-coord-chip {
+    position: absolute;
+    top: 48px;
+    left: 12px;
+    background: rgba(11, 18, 28, 0.88);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    color: #9cb6d4;
+    font-family: Consolas, monospace;
+    pointer-events: none;
+    z-index: 10;
+  }
+
+  /* Floating hover door/POI inspector tooltip */
+  .bt-tooltip {
+    position: absolute;
+    display: none;
+    pointer-events: none;
+    background: rgba(9, 16, 26, 0.95);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: #e6f1ff;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+    z-index: 25;
+    max-width: 300px;
+    font-family: Consolas, "Microsoft YaHei", monospace;
+  }
+
+  /* Empty state welcome drop card */
+  .bt-welcome {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    z-index: 8;
+  }
+  .bt-welcome.hidden { display: none; }
+  .bt-welcome-box {
+    max-width: 560px;
+    width: 100%;
+    background: rgba(14, 22, 34, 0.92);
+    border: 2px dashed #2e4a6d;
+    border-radius: 14px;
+    padding: 32px 28px;
+    text-align: center;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  }
+  .bt-welcome-box h2 {
+    font-size: 18px;
+    margin-bottom: 10px;
+    color: #eff6ff;
+  }
+  .bt-welcome-box p {
+    font-size: 13px;
+    color: #96b0ce;
+    line-height: 1.75;
+    margin-bottom: 16px;
+  }
+  .bt-welcome-code {
+    display: inline-block;
+    background: #09101a;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: Consolas, monospace;
+    font-size: 11.5px;
+    color: #7dd3fc;
+    margin: 2px 3px;
+  }
+  .bt-welcome-actions {
+    display: flex;
+    justify-content: center;
+    gap: 10px;
+    margin-top: 16px;
+    flex-wrap: wrap;
+  }
+
+  /* Right QA diagnostic panel */
+  .bt-right {
+    width: 295px;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .bt-sec {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 9px 10px;
+  }
+  .bt-sec-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #c8def5;
+    margin-bottom: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .bt-kv {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 10px;
+    font-size: 11.5px;
+  }
+  .bt-kv .k { color: var(--muted); }
+  .bt-kv .v { color: #e6f0fc; font-family: Consolas, monospace; text-align: right; word-break: break-all; }
+  .bt-warn-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .bt-warn-item {
+    padding: 5px 7px;
+    border-radius: 4px;
+    line-height: 1.45;
+  }
+  .bt-warn-item.ok { background: rgba(52, 211, 153, 0.12); color: #86efac; border: 1px solid rgba(52, 211, 153, 0.3); }
+  .bt-warn-item.warn { background: rgba(251, 191, 36, 0.14); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.35); }
+  .bt-warn-item.err { background: rgba(248, 113, 113, 0.16); color: #fecaca; border: 1px solid rgba(248, 113, 113, 0.45); }
+  .bt-floor-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    font-family: Consolas, monospace;
+  }
+  .bt-floor-table th, .bt-floor-table td {
+    padding: 4px 5px;
+    border-bottom: 1px solid rgba(34, 50, 71, 0.65);
+    text-align: left;
+  }
+  .bt-floor-table th { color: var(--muted); font-weight: 600; }
+  .bt-floor-table tr.clickable { cursor: pointer; }
+  .bt-floor-table tr.clickable:hover { background: rgba(59, 158, 255, 0.12); }
+  .bt-qa-btns {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .bt-legend-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 8px;
+    font-size: 11px;
+    color: #b7cce4;
+  }
+  .bt-leg-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .bt-leg-ico {
+    width: 18px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  /* Toast banner */
+  .bt-toast {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(14, 24, 38, 0.96);
+    border: 1px solid var(--accent);
+    color: #eff6ff;
+    padding: 8px 16px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    z-index: 90;
+    display: none;
+    max-width: 90vw;
+  }
+  .bt-toast.show { display: block; }
+  .bt-toast.ok { border-color: var(--ok); color: #d1fae5; }
+  .bt-toast.warn { border-color: var(--warn); color: #fef3c7; }
+  .bt-toast.err { border-color: var(--err); color: #fee2e2; }
+
+  /* Full-window drop overlay */
+  .bt-drop {
+    position: fixed;
+    inset: 0;
+    background: rgba(7, 13, 22, 0.86);
+    border: 3px dashed var(--cyan);
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    z-index: 100;
+    pointer-events: none;
+    text-align: center;
+    padding: 20px;
+  }
+  .bt-drop.show { display: flex; }
+  .bt-drop h2 { font-size: 22px; color: #e6fffb; }
+  .bt-drop p { font-size: 13.5px; color: #9bc0e3; }
+
+  input[type="file"] { display: none; }
+
+  @media (max-width: 1080px) {
+    .bt-right { width: 250px; }
+    .bt-left { width: 235px; }
+  }
+</style>
+</head>
+<body>
+<div class="bt-app">
+  <header class="bt-top">
+    <div class="bt-brand">
+      <span id="btTitleText">SWAT4 Blueprint Tester &amp; QA</span>
+      <span class="bt-pill">BLUEPRINT QA</span>
+      <span class="bt-map-badge" id="btMapBadge">Drop blueprint files to inspect...</span>
+    </div>
+    <div class="bt-tools">
+      <button class="bt-btn active" id="btnDoors" title="Hotkey D: Toggle scanned doors and swing directions">Doors (D)</button>
+      <button class="bt-btn" id="btnDoorIds" title="Hotkey L: Show door IDs D1..Dn">Door IDs (L)</button>
+      <button class="bt-btn" id="btnPois" title="Hotkey P: Show clustered spawn &amp; mission POIs">POIs (P)</button>
+      <button class="bt-btn" id="btnGrid" title="Hotkey G: Show 256 UE coordinate grid">Grid (G)</button>
+      <button class="bt-btn" id="btnSplit" title="Hotkey S: Preview all floor layers side-by-side">Split Floors (S)</button>
+      <button class="bt-btn" id="btnReset" title="Hotkey R / Double-click canvas: Reset zoom &amp; center">Reset View (R)</button>
+      <div class="bt-sep"></div>
+      <button class="bt-btn primary" id="btnPickFiles" title="Select one or more *.scan.json(.gz) or meta.json + floor_*.svg files">Import Files</button>
+      <button class="bt-btn" id="btnPickFolder" title="Select an entire MapScans or blueprints folder for batch QA">Import Folder</button>
+      <button class="bt-btn" id="btnOpenReplay" title="Open the full 2D Tactical Replay Player">Open Replay Player</button>
+      <div class="bt-lang-switch" id="btLangSwitch" role="group" aria-label="Language">
+        <button class="bt-lang-btn active" type="button" data-lang="en">EN</button>
+        <button class="bt-lang-btn" type="button" data-lang="zh">中文</button>
+      </div>
+      <input type="file" id="fileInput" multiple accept=".json,.gz,.svg" />
+      <input type="file" id="folderInput" webkitdirectory directory multiple />
+    </div>
+  </header>
+
+  <main class="bt-body">
+    <!-- Left batch queue -->
+    <aside class="bt-left">
+      <div class="bt-left-hdr">
+        <div class="bt-left-row">
+          <span class="bt-left-title" id="btListCount">Blueprints (0)</span>
+          <button class="bt-btn sm" id="btnClearList" title="Clear imported list">Clear</button>
+        </div>
+        <input class="bt-search" id="btSearch" type="search" placeholder="Filter map name..." />
+        <div class="bt-filter-tabs">
+          <button class="bt-ftab active" data-filter="all" id="ftabAll">All</button>
+          <button class="bt-ftab" data-filter="warn" id="ftabWarn">Warn</button>
+          <button class="bt-ftab" data-filter="pass" id="ftabPass">Pass</button>
+          <button class="bt-ftab" data-filter="fail" id="ftabFail">Rescan</button>
+        </div>
+      </div>
+      <div class="bt-list" id="btMapList">
+        <div class="bt-empty-list">
+          No blueprints loaded yet<br />
+          Drag &amp; drop multiple <code>*.scan.json(.gz)</code><br />
+          files from <b>MapScans</b> directly here
+        </div>
+      </div>
+      <div class="bt-left-foot">
+        <div class="bt-foot-stats">
+          <span id="btStatPass">Pass: 0</span>
+          <span id="btStatFail">Rescan: 0</span>
+          <span id="btStatWarn">Warn: 0</span>
+        </div>
+        <button class="bt-btn sm" id="btnCopyRescan" style="justify-content:center" title="Copy all maps marked [Rescan] to paste into batch_maps.txt">Copy [Rescan] List (batch_maps.txt)</button>
+      </div>
+    </aside>
+
+    <!-- Center interactive canvas -->
+    <section class="bt-stage" id="btStage">
+      <canvas id="btCanvas"></canvas>
+      <div class="bt-floor-bar" id="btFloorBar"></div>
+      <div class="bt-coord-chip" id="btCoordChip">Scroll to zoom · Left-drag to pan · Shift+drag or Right-drag to measure · ↑/↓ switch map</div>
+      <div class="bt-tooltip" id="btTooltip"></div>
+
+      <div class="bt-welcome" id="btWelcome">
+        <div class="bt-welcome-box">
+          <h2 id="btWelcomeTitle">Drag &amp; Drop Map Blueprint Files Here</h2>
+          <p id="btWelcomeDesc">
+            Uses the <b>exact same wall vectorization &amp; dynamic door engine</b> as the 2D Tactical Replay Player for fast batch QA.<br />
+            Drop 1 or dozens of blueprints at once and step through them with <b>↑ / ↓</b>:
+          </p>
+          <div>
+            <span class="bt-welcome-code">*.scan.json</span>
+            <span class="bt-welcome-code">*.scan.json.gz</span>
+            <span class="bt-welcome-code">meta.json + floor_*.svg</span>
+            <span class="bt-welcome-code" id="btWelcomeCodeFolder">Entire MapScans Folder</span>
+          </div>
+          <div class="bt-welcome-actions">
+            <button class="bt-btn primary" id="btnWelcomeFiles">Select Blueprint Files</button>
+            <button class="bt-btn" id="btnWelcomeFolder">Select MapScans Folder</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right QA Diagnostics -->
+    <aside class="bt-right">
+      <div class="bt-sec">
+        <div class="bt-sec-title">
+          <span id="btSecQaTitle">Manual QA Verdict</span>
+          <span id="btQaBadge" style="font-size:11px;color:#839ab5">Unmarked</span>
+        </div>
+        <div class="bt-qa-btns">
+          <button class="bt-btn ok" id="btnMarkPass" disabled title="Hotkey Y">✓ Pass (Y)</button>
+          <button class="bt-btn warn" id="btnMarkFail" disabled title="Hotkey N">✗ Rescan (N)</button>
+        </div>
+      </div>
+
+      <div class="bt-sec">
+        <div class="bt-sec-title"><span id="btSecDiagTitle">Auto Diagnostics</span></div>
+        <div class="bt-warn-list" id="btDiagList">
+          <div class="bt-warn-item ok">Import a blueprint to inspect cell density, walls, floor layers, and doors.</div>
+        </div>
+      </div>
+
+      <div class="bt-sec">
+        <div class="bt-sec-title"><span id="btSecInfoTitle">Blueprint Metadata</span></div>
+        <div class="bt-kv" id="btInfoKv">
+          <span class="k">Map Name</span><span class="v">-</span>
+          <span class="k">Source</span><span class="v">-</span>
+          <span class="k">Grid Step</span><span class="v">-</span>
+          <span class="k">Map Bounds</span><span class="v">-</span>
+          <span class="k">Walkable Cells</span><span class="v">-</span>
+          <span class="k">Wall Hits</span><span class="v">-</span>
+          <span class="k">Interactive / Total</span><span class="v">-</span>
+          <span class="k">POIs</span><span class="v">-</span>
+          <span class="k">Compile Time</span><span class="v">-</span>
+        </div>
+      </div>
+
+      <div class="bt-sec">
+        <div class="bt-sec-title"><span id="btSecFloorTitle">Floor Breakdown</span></div>
+        <table class="bt-floor-table">
+          <thead><tr><th id="thFloor">Floor</th><th id="thPeak">Z Peak</th><th id="thDoors">Doors</th><th id="thCells">Cells/Status</th></tr></thead>
+          <tbody id="btFloorTable">
+            <tr><td colspan="4" style="color:#6d84a0;text-align:center">-</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="bt-sec">
+        <div class="bt-sec-title"><span id="btSecLegendTitle">Legend &amp; Quick Export</span></div>
+        <div class="bt-legend-grid" style="margin-bottom:9px">
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><line x1="2" y1="7" x2="16" y2="7" stroke="#dce9f8" stroke-width="2.6" stroke-linecap="round"/></svg>
+            <span id="legSolidWall">Solid Wall</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><line x1="2" y1="7" x2="16" y2="7" stroke="#6e92b5" stroke-width="1.8" stroke-dasharray="3.5,2.2"/></svg>
+            <span id="legCover">Low / Partial Cover</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><rect x="2" y="2" width="14" height="10" rx="1.5" fill="#23364d" stroke="#487099" stroke-width="1"/><line x1="4" y1="12" x2="10" y2="2" stroke="#3b5e82" stroke-width="1.6"/><line x1="9" y1="12" x2="15" y2="2" stroke="#3b5e82" stroke-width="1.6"/></svg>
+            <span id="legStairs">Stairs / Ramp</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><line x1="3" y1="7" x2="15" y2="7" stroke="#f5b041" stroke-width="2.8" stroke-linecap="round"/><circle cx="3" cy="7" r="2" fill="#ffe4ad"/></svg>
+            <span id="legDoorClosed">Closed Door</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><path d="M14,11 A10,10 0 0,0 4,2" fill="none" stroke="#f5b041" stroke-width="1.1" stroke-dasharray="2.5,2" opacity="0.75"/><line x1="4" y1="11" x2="4" y2="2" stroke="#f5b041" stroke-width="2.5" stroke-linecap="round"/><circle cx="4" cy="11" r="1.9" fill="#ffe4ad"/></svg>
+            <span id="legDoorOpen">Open Door</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><line x1="3" y1="7" x2="15" y2="7" stroke="#f5b041" stroke-width="2.8" stroke-linecap="round"/><line x1="7" y1="7" x2="11" y2="7" stroke="#ff5a5f" stroke-width="3.2" stroke-linecap="round"/><circle cx="3" cy="7" r="1.9" fill="#ffe4ad"/></svg>
+            <span id="legDoorLocked">Locked Door</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><path d="M14,11 A10,10 0 0,0 4,2" fill="none" stroke="#ff7b54" stroke-width="1.1" stroke-dasharray="2.5,2" opacity="0.75"/><line x1="4" y1="11" x2="4" y2="2" stroke="#ff7b54" stroke-width="2.5" stroke-linecap="round"/><circle cx="4" cy="11" r="1.9" fill="#ffb899"/></svg>
+            <span id="legDoorBroken">Breached Door</span>
+          </div>
+          <div class="bt-leg-item">
+            <svg class="bt-leg-ico" viewBox="0 0 18 14"><line x1="3" y1="7" x2="15" y2="7" stroke="#64748b" stroke-width="1.6" stroke-dasharray="3,2.5"/><circle cx="3" cy="7" r="1.5" fill="#64748b"/><circle cx="15" cy="7" r="1.5" fill="#64748b"/></svg>
+            <span id="legDoorEmpty">Empty Doorframe</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="bt-btn sm" id="btnDlMeta" disabled style="flex:1;justify-content:center">Download meta.json</button>
+          <button class="bt-btn sm" id="btnDlSvg" disabled style="flex:1;justify-content:center">Download Floor SVG</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<div class="bt-drop" id="btDrop">
+  <h2 id="btDropTitle">Release to Load Map Blueprints</h2>
+  <p id="btDropSub">Supports *.scan.json / *.scan.json.gz / meta.json + floor_*.svg or an entire MapScans folder</p>
+</div>
+<div class="bt-toast" id="btToast"></div>
+
+<script src="replay-i18n.js"></script>
+<script src="replay-player.js"></script>
+<script src="blueprint-tester.js"></script>
+</body>
+</html>

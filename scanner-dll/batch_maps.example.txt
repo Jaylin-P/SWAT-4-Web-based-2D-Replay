@@ -1,0 +1,10 @@
+# Automated batch map scan list (one map name per line, with or without .s4m extension)
+# Usage: copy and rename to batch_maps.txt in the game's System folder, then press F8 in-game.
+MP-FoodWall
+MP-ABomb
+MP-Hospital
+MP-FairfaxResidence
+MP-ArmsDeal
+MP-JewelryHeist
+MP-Courthouse
+MP-DNA

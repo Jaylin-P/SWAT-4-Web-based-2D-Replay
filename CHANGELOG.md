@@ -1,0 +1,87 @@
+# Changelog
+
+[English](CHANGELOG.md) | [简体中文](CHANGELOG.zh-CN.md)
+
+All notable changes to the **SWAT 4 Web-based 2D Tactical Replay System** are documented in this file.  
+Official Chinese Community live update log: [https://swat4.cn/upd/replay](https://swat4.cn/upd/replay)
+
+---
+
+## [2026-12-25]
+
+### Added
+- Mid-air explosion multi-floor impact layer detection with cross-floor stacked indicator arrows.
+- Real-time dropped evidence trajectory tracking.
+- Dynamic CO-OP Red/Blue squad and Squad Leader (`★`) display, supporting live cross-squad card migration, synchronized squad headers and counts, and automatic leader pinning.
+- PVP team group headers with seamless camera follow-lock and unit inspector handoff.
+- Enhanced penetration follow-through and multi-pellet ray matching, preserving all raw impact points, all penetration/ricochet vertices, and 3D muzzle aim direction & range.
+- Boolean direct-hit detection for Triple-Baton and all grenade launchers, plus high-speed ballistic tracking on polled fire paths so all 3 bouncing split projectiles of Triple-Baton rounds are tracked end-to-end.
+- Event tracking for suspect/hostage kneeling surrender/compliance and suspect stand-up revolt, automatically distinguishing fake surrender (drawing a concealed sidearm) from standing up to reclaim a dropped weapon.
+- Visual kneeling surrender badge on the 2D map.
+- Dynamic map callout, tactical event feed, and timeline markers for suspect stand-up revolt and fake surrender.
+
+### Changed
+- Tuned explosive blast radius expansion animation speed.
+- Refactored sidebar unit card layout to eliminate height jitter.
+- Automatically close the Match List drawer when clicking (desktop) or tapping (mobile) the map canvas.
+
+### Fixed
+- Calibrated throwable explosion blast occlusion geometry.
+- Fixed player team/squad switch notification callouts.
+- Fixed 40mm grenade launcher detonations being mislabeled as fragmentation grenades.
+- Fixed dropped weapon evidence position offset and missing collector attribution.
+- Fixed duplicate same-name cards appearing after a PVP team switch and respawn.
+- Fixed Beanbag shotgun penetration hits being misclassified as generic Stinger/stun instead of Beanbag stun.
+- Fixed Pepper-Ball penetration hits being misclassified as CS Gas instead of Pepper-Ball stun.
+- Fixed occasional missed recording of non-lethal shots.
+- Fixed empty shooter and default weapon name being recorded when hitting an already-stunned target with follow-up shots.
+- Fixed Pepper Spray hits occasionally bypassing engine attribution and losing the true shooter and weapon name.
+- Fixed melee bash strikes occasionally being misclassified as Stinger/stun instead of melee strike.
+- Fixed suspects standing up to reclaim their own dropped weapon causing that evidence item to be wrongly marked as destroyed or collected.
+
+---
+
+## [2026-12-24]
+
+### Fixed
+- Fixed backend health-monitoring uploader instances overwriting each other due to missing port, path, and host isolation.
+- Fixed stale renamed instances or frozen server processes failing to trigger health-monitor alerts.
+- Resolved potential blocking and hot-path performance issues in the server replay recorder plugin (`msimg32.dll`).
+
+---
+
+## [2026-12-23]
+
+### Added
+- Display a "Switched Team" callout on the map and in the tactical event feed when a PVP player switches sides mid-round.
+- Dimmed styling and switched-team badge for a player's previous team entry in the sidebar.
+- Live server join/leave detection synchronized across the sidebar roster, 2D map, and tactical event feed.
+- Dedicated dynamic Spectator group with state transitions, bidirectional timeline sync, spectator feed events, and legend icon.
+
+### Changed
+- Stopped auto-loading and auto-playing a demo on page open; the player now waits for user selection or local file import.
+- Grouped matches in the Match List by live game server hostname (`ServerName`).
+- Refined replay viewer UI layout.
+- Closing the unit inspector card no longer automatically releases camera follow-lock.
+- Removed the persistent top follow-lock banner; an unlock prompt now appears automatically when attempting to pan the locked viewport.
+- Mobile display and touch UX overhaul: removed fixed-height squishing, added sticky bottom playback controls, single-row horizontally scrollable top toolbar with high-frequency buttons up front, full touch gestures (single-finger pan, pinch-to-zoom, tap to select/dismiss unit card, double-tap to reset view), and HUD overlap/overflow prevention.
+
+### Fixed
+- Fixed abnormal round endings re-recording deceased bodies of disconnected players into the next round.
+- Fixed the timeline scrub bar being obscured and unclickable in Theater Fullscreen mode.
+- Fixed surviving player pawns not immediately destroyed during post-round scoreboard screens causing ghost AFK recordings.
+- Fixed UE2 heap pointer reuse collisions and cross-team overwrites causing incorrect team sync and duplicate-unit spam in the same frame.
+- Fixed same-team duplicate player names swallowing corpses or terminating recording prematurely.
+- Fixed cross-team duplicate player names falsely triggering "Switched Team" events.
+- Fixed unit registration index conflicts and added support for mid-round `/name` renames.
+- Fixed evidence items remaining stuck at their original pre-drop position after a suspect moved and died.
+- Fixed Battering Ram breaches not showing breach events or visual effects.
+- Improved `scanner-dll` to fix missing walkable areas on maps with bullet-penetrable metal grating terrain.
+- Fixed duplicate explosion detection for thrown gadgets.
+- Fixed SEF-family empty tactical slot placeholders and pre-spawned unowned multiplayer objects displaying nonexistent equipment in the player roster.
+
+---
+
+## [2026-12-22] — Initial Public Beta
+
+- Launched the SWAT 4 Web-based 2D Tactical Replay System for public beta testing.

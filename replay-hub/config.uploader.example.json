@@ -1,0 +1,18 @@
+{
+  "hub_url": "https://example.com",
+  "ingest_secret": "REPLACE_WITH_SAME_64_HEX_RANDOM_SECRET",
+  "host_label": "game-host-1",
+  "watch_dirs": [
+    "C:\\SWAT4-Replays"
+  ],
+  "server_name_map": {
+    "SEF-FR_Tactical_Edition": "FRTE CO-OP",
+    "ContentExpansion": "SWAT4X Server"
+  },
+  "state_file": "./uploader_state.json",
+  "poll_interval_sec": 5,
+  "settle_sec": 2.5,
+  "health_interval_sec": 60,
+  "max_initial_age_days": 30,
+  "request_timeout_sec": 20
+}

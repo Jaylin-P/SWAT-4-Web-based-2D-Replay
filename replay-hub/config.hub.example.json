@@ -1,0 +1,17 @@
+{
+  "host": "127.0.0.1",
+  "port": 8895,
+  "data_dir": "./data",
+  "ingest_secret": "REPLACE_WITH_64_HEX_RANDOM_SECRET",
+  "admin_token": "REPLACE_WITH_ADMIN_HEALTH_TOKEN",
+  "health_public": false,
+  "allowed_origins": [
+    "https://example.com"
+  ],
+  "retention_days": 30,
+  "max_storage_mb": 8192,
+  "max_upload_bytes": 6291456,
+  "max_decompressed_bytes": 33554432,
+  "hmac_skew_sec": 300,
+  "prune_interval_sec": 1800
+}
