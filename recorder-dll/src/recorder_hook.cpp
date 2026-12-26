@@ -93,12 +93,15 @@ constexpr int32_t kOff_UObject_Outer = 0x18;
 constexpr int32_t kOff_UField_SuperField = 0x28;
 constexpr int32_t kOff_UField_Next = 0x2C;
 constexpr int32_t kOff_UStruct_Children = 0x40;
+constexpr int32_t kOff_UProperty_ArrayDim = 0x34;       // Verified in Vanilla 1.1 & TSS 1.0 Core.dll UProperty::GetSize()
+constexpr int32_t kOff_UProperty_ElementSize = 0x38;    // Verified in Vanilla 1.1 & TSS 1.0 Core.dll UProperty::GetSize()
 constexpr int32_t kOff_UProperty_Offset = 0x50;
 constexpr int32_t kOff_UBoolProperty_BitMask = 0x74;
 constexpr int32_t kOff_ULevel_Model = 0x90;             // Verified in Vanilla 1.1 & TSS 1.0 Engine.dll UModel::PointRegion call sites
 constexpr uint32_t kTraceFlagsBspOnly = 0x0004u;        // TRACE_Level: BSP walls/floors/ceilings only
 constexpr uint32_t kTraceFlagsStaticWorld = 0x0084u;    // TRACE_Level | TRACE_LevelGeometry: BSP + StaticMeshes/tables/doors (nearest hit)
 constexpr uint32_t kTraceFlagsVisibleWorld = 0x0086u;   // Exact Engine.dll execVisibleCollidingActors flags: TRACE_Movers|TRACE_Level|TRACE_LevelGeometry (nearest hit!)
+constexpr uint32_t kTraceFlagsTaserWorld = 0x0096u;     // TRACE_Movers|TRACE_Level|TRACE_LevelGeometry|TRACE_Others: walls/cover/closed doors/glass/shields (non-penetrating)
 constexpr uint32_t kTraceFlagsFastTrace = 0x0286u;      // Exact Engine.dll execFastTrace flags (boolean LOS only! TRACE_StopAtFirstHit aborts on far BSP before checking closer StaticMeshes!)
 
 // ============================================================================
@@ -878,7 +881,9 @@ static bool ClassNameContainsI(UClass* cls, const wchar_t* needle) noexcept {
     return ContainsAsciiI(h, n.c_str());
 }
 
-static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& outOffset, uint32_t* outBitMask = nullptr) {
+static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& outOffset,
+                                uint32_t* outBitMask = nullptr,
+                                int32_t* outArrayDim = nullptr, int32_t* outElemSize = nullptr) {
     if (!IsValidPtr(cls) || !propName) return false;
     UClass* propStaticCls = g_fnUPropertyStaticClass ? g_fnUPropertyStaticClass() : nullptr;
     UClass* boolStaticCls = g_fnUBoolPropertyStaticClass ? g_fnUBoolPropertyStaticClass() : nullptr;
@@ -888,7 +893,7 @@ static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& o
         if (!IsReadableRange(curCls, 0x48)) break;
         void* field = ReadPtr(curCls, kOff_UStruct_Children);
         for (int guard = 0; guard < 1024 && IsValidPtr(field); ++guard) {
-            if (!IsReadableRange(field, 0x48)) break;
+            if (!IsReadableRange(field, 0x58)) break;
             const wchar_t* nm = SafeGetNameW(reinterpret_cast<const UObject*>(field));
             if (nm && _wcsicmp(nm, propName) == 0) {
                 bool isProp = true;
@@ -899,6 +904,8 @@ static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& o
                     const int32_t off = ReadInt32(field, kOff_UProperty_Offset);
                     if (off >= 0 && off < 0x10000) {
                         outOffset = off;
+                        if (outArrayDim) *outArrayDim = ReadInt32(field, kOff_UProperty_ArrayDim);
+                        if (outElemSize) *outElemSize = ReadInt32(field, kOff_UProperty_ElementSize);
                         if (outBitMask) {
                             *outBitMask = 0;
                             if (g_fnIsA && IsValidPtr(boolStaticCls) &&
@@ -1003,7 +1010,10 @@ struct ClassOffsets {
     bool isOfficerRed2 = false;
     bool isSniperPawn = false;
     bool isSniperRifle = false;
+    bool isTaserClass = false;
     bool isMeleeTaserEquip = false;
+    bool isShieldEquip = false;
+    bool isHandsActor = false;
     bool isProjectile = false;
     bool isBomb = false;
     bool isBoobyTrap = false;
@@ -1165,6 +1175,12 @@ struct ClassOffsets {
     int32_t offWepAmmo = -1;
     int32_t offNextFireTime = -1;
     int32_t offWepRange = -1;
+    int32_t offAimError = -1;
+    int32_t offStandingAimError = -1;
+    int32_t offCanShootThroughGlass = -1; uint32_t maskCanShootThroughGlass = 0;
+    int32_t offTaserProbes = -1;
+    int32_t taserProbeArrayDim = 0;
+    int32_t taserProbeElemSize = 0;
     int32_t offMuzzleVelocity = -1;
     int32_t offPenetratesDoors = -1; uint32_t maskPenetratesDoors = 0;
     int32_t offShotgunPenDoor = -1; uint32_t maskShotgunPenDoor = 0;
@@ -1343,9 +1359,19 @@ static const ClassOffsets& GetClassOffsets(UClass* cls) {
     co.probed = true;
     co.className = GetClassNameUtf8(cls);
     co.gadgetKind = ClassifyGadgetClass(co.className);
-    if (ClassInheritsNameI(cls, L"Taser")) {
+    co.isTaserClass = ClassInheritsNameI(cls, L"Taser");
+    if (co.isTaserClass) {
         co.gadgetKind = "taser";
+        int32_t pOff = -1, pDim = 0, pSz = 0;
+        if (FindPropertyInClass(cls, L"probes", pOff, nullptr, &pDim, &pSz) &&
+            pOff >= 0 && pDim >= 1 && pDim <= 8 && pSz >= 16 && pSz <= 256) {
+            co.offTaserProbes = pOff;
+            co.taserProbeArrayDim = pDim;
+            co.taserProbeElemSize = pSz;
+        }
     }
+    co.isShieldEquip = ClassInheritsNameI(cls, L"ShieldEquip") || ClassNameContainsI(cls, L"ShieldEquip");
+    co.isHandsActor = ClassInheritsNameI(cls, L"Hands");
 
     co.isDoorHelper = ClassNameContainsI(cls, L"DoorBuffer") || ClassNameContainsI(cls, L"AntiPortal");
     co.isDoor = !co.isDoorHelper && (ClassInheritsNameI(cls, L"SwatDoor") || ClassInheritsNameI(cls, L"Door"));
@@ -1735,6 +1761,9 @@ static const ClassOffsets& GetClassOffsets(UClass* cls) {
         FindPropertyInClass(cls, L"Ammo", co.offWepAmmo);
         FindPropertyInClass(cls, L"NextFireTime", co.offNextFireTime);
         FindPropertyInClass(cls, L"Range", co.offWepRange);
+        FindPropertyInClass(cls, L"AimError", co.offAimError);
+        FindPropertyInClass(cls, L"StandingAimError", co.offStandingAimError);
+        FindPropertyInClass(cls, L"bCanShootThroughGlass", co.offCanShootThroughGlass, &co.maskCanShootThroughGlass);
         FindPropertyInClass(cls, L"MuzzleVelocity", co.offMuzzleVelocity);
         FindPropertyInClass(cls, L"bPenetratesDoors", co.offPenetratesDoors, &co.maskPenetratesDoors);
         FindPropertyInClass(cls, L"bPenetratesDoor", co.offShotgunPenDoor, &co.maskShotgunPenDoor);
@@ -5198,10 +5227,87 @@ static bool IsHitActorADoor(AActor* hitActor) {
     return false;
 }
 
+static bool WeaponCanShootThroughGlass(void* wepPtr, const ClassOffsets& wco, const std::string& effGadget) {
+    if (effGadget == "taser" || effGadget == "pepper_spray" || effGadget == "pepper_ball") return false;
+    if (IsValidPtr(wepPtr) && wco.offCanShootThroughGlass >= 0 && wco.maskCanShootThroughGlass) {
+        return ReadBoolProp(wepPtr, wco.offCanShootThroughGlass, wco.maskCanShootThroughGlass);
+    }
+    return true;
+}
+
+static bool IsTaserTraceIgnoredActor(AActor* hitActor, AActor* shooter) {
+    if (!IsValidPtr(hitActor) || !g_fnGetClass) return false;
+    if (hitActor == shooter) return true;
+    UClass* hcls = g_fnGetClass(reinterpret_cast<const UObject*>(hitActor));
+    if (!IsValidPtr(hcls)) return false;
+    const auto& hco = GetClassOffsets(hcls);
+    // 1. Ignore skeletal SwatDoor animation wrapper (solid DoorModel StaticMesh still blocks!)
+    if (hco.isDoor && !hco.isDoorModel) return true;
+    // 2. Ignore hidden / DT_None non-LevelInfo actors (triggers, blocking volumes, projectors)
+    const bool isLevelInfo = ClassInheritsNameI(hcls, L"LevelInfo");
+    if (!isLevelInfo) {
+        if (hco.offHidden >= 0 && hco.maskHidden && ReadBoolProp(hitActor, hco.offHidden, hco.maskHidden)) return true;
+        if (hco.offDrawType >= 0 && ReadByte(hitActor, hco.offDrawType) == 0u) return true;
+    }
+    // 3. Ignore shooter's own ShieldEquip and Hands (enemy's ShieldEquip still blocks!)
+    if (hco.isShieldEquip && hco.offOwner >= 0) {
+        AActor* own = static_cast<AActor*>(ReadPtr(hitActor, hco.offOwner));
+        if (own == shooter) return true;
+    }
+    if (hco.isHandsActor) return true;
+    if (hco.offOwner >= 0) {
+        AActor* own = static_cast<AActor*>(ReadPtr(hitActor, hco.offOwner));
+        if (IsValidPtr(own)) {
+            UClass* ocls = g_fnGetClass(reinterpret_cast<const UObject*>(own));
+            if (IsValidPtr(ocls) && GetClassOffsets(ocls).isHandsActor) return true;
+        }
+    }
+    return false;
+}
+
+static float FindNearestLivePawnHitOnRay(const std::string& shooterId, const FVector& start,
+                                         float dx, float dy, float dz, float maxDist) {
+    if (maxDist <= 8.0f) return maxDist;
+    const float dxy2 = dx * dx + dy * dy;
+    float bestPawnT = maxDist;
+    for (const auto& kv : g_sess.unitLast) {
+        if (!shooterId.empty() && kv.first == shooterId) continue;
+        const auto& u = kv.second;
+        if (!u.hasSample) continue;
+        if ((u.flags & 1u) == 0u || (u.flags & 8u) != 0u || (u.flags & (1u << 28u)) != 0u) continue; // dead / incap / EMT-evac
+        const float ocx = start.X - u.x;
+        const float ocy = start.Y - u.y;
+        const float rad = 20.0f;
+        float tHit = -1.0f;
+        if (dxy2 > 1e-6f) {
+            const float b = ocx * dx + ocy * dy;
+            const float c = ocx * ocx + ocy * ocy - rad * rad;
+            const float disc = b * b - dxy2 * c;
+            if (disc < 0.0f) continue;
+            const float sq = std::sqrt(disc);
+            const float t0 = (-b - sq) / dxy2;
+            const float t1 = (-b + sq) / dxy2;
+            tHit = (t0 >= 8.0f) ? t0 : ((t1 >= 8.0f) ? t1 : -1.0f);
+        } else {
+            if (ocx * ocx + ocy * ocy > rad * rad) continue;
+            tHit = (dz != 0.0f) ? (((u.z + 24.0f) - start.Z) / dz) : -1.0f;
+        }
+        if (tHit < 8.0f || tHit >= bestPawnT) continue;
+        const float hz = start.Z + dz * tHit;
+        const float zTop = ((u.flags & 2u) != 0u) ? 26.0f : 48.0f; // crouched vs standing
+        if (hz >= u.z - 44.0f && hz <= u.z + zTop) {
+            bestPawnT = tHit;
+        }
+    }
+    return bestPawnT;
+}
+
 static void ComputeTracerPath3D(ULevel* level, AActor* shooter, const FVector& pos, float eyeH,
                                 float pitchRad, float yawRad, float maxDist, bool allowDoorPen,
                                 std::vector<BulletPathNode>& outPath,
-                                float& outTx, float& outTy, float& outTz) {
+                                float& outTx, float& outTy, float& outTz,
+                                bool canShootThroughGlass = true,
+                                const std::string& shooterIdForPawnStop = {}) {
     outPath.clear();
     const float cp = std::cos(pitchRad);
     const float dx = cp * std::cos(yawRad);
@@ -5218,41 +5324,196 @@ static void ComputeTracerPath3D(ULevel* level, AActor* shooter, const FVector& p
     FVector curStart = start;
     AActor* curIgnore = shooter;
     float remDist = maxDist;
+    float traveled = 0.0f;
     const FVector zeroExt{0.0f, 0.0f, 0.0f};
+    const uint32_t traceFlags = canShootThroughGlass ? kTraceFlagsStaticWorld : kTraceFlagsTaserWorld;
+    int penHops = 0;
 
-    for (int hop = 0; hop < 3 && remDist > 8.0f; ++hop) {
+    for (int iter = 0; iter < 8 && remDist > 8.0f; ++iter) {
         const FVector end{curStart.X + dx * remDist, curStart.Y + dy * remDist, curStart.Z + dz * remDist};
         FCheckResult hit{};
         hit.Time = 1.0f;
-        const int32_t clear = g_fnSingleLineCheck(level, &hit, curIgnore, &end, &curStart, kTraceFlagsStaticWorld, zeroExt);
+        const int32_t clear = g_fnSingleLineCheck(level, &hit, curIgnore, &end, &curStart, traceFlags, zeroExt);
         if (clear == 0 && hit.Time < 1.0f &&
             std::isfinite(hit.Location.X) && std::isfinite(hit.Location.Y) && std::isfinite(hit.Location.Z)) {
             const float segDist = std::max(0.0f, hit.Time * remDist);
-            if (allowDoorPen && hop < 2 && IsHitActorADoor(hit.Actor)) {
+            if (!canShootThroughGlass && IsValidPtr(hit.Actor) && IsTaserTraceIgnoredActor(hit.Actor, shooter)) {
+                const float stepPast = 4.0f;
+                curStart = {hit.Location.X + dx * stepPast, hit.Location.Y + dy * stepPast, hit.Location.Z + dz * stepPast};
+                curIgnore = hit.Actor;
+                traveled += segDist + stepPast;
+                remDist -= (segDist + stepPast);
+                continue;
+            }
+            if (allowDoorPen && penHops < 2 && IsHitActorADoor(hit.Actor)) {
                 outPath.push_back({hit.Location.X, hit.Location.Y, hit.Location.Z, 1});
                 const float stepPast = 18.0f;
                 curStart = {hit.Location.X + dx * stepPast, hit.Location.Y + dy * stepPast, hit.Location.Z + dz * stepPast};
                 curIgnore = hit.Actor;
+                traveled += segDist + stepPast;
                 remDist -= (segDist + stepPast);
+                ++penHops;
                 continue;
             }
+            traveled += segDist;
             outPath.push_back({hit.Location.X, hit.Location.Y, hit.Location.Z, 3});
             outTx = hit.Location.X;
             outTy = hit.Location.Y;
             outTz = hit.Location.Z;
-            return;
+            break;
         }
+        traveled += remDist;
         outPath.push_back({end.X, end.Y, end.Z, 3});
         outTx = end.X;
         outTy = end.Y;
         outTz = end.Z;
-        return;
+        break;
     }
     if (outPath.size() >= 2) {
         outPath.back().tag = 3;
         outTx = outPath.back().x;
         outTy = outPath.back().y;
         outTz = outPath.back().z;
+    }
+    // For single-segment non-penetrating fallback shots (e.g. Beanbag / BreachingSG / non-pen firearms),
+    // stop cleanly on the nearest live Pawn along the ray instead of passing through to the far wall!
+    if (!allowDoorPen && !shooterIdForPawnStop.empty() && outPath.size() == 2 && traveled > 8.0f) {
+        const float pawnT = FindNearestLivePawnHitOnRay(shooterIdForPawnStop, start, dx, dy, dz, traveled);
+        if (pawnT < traveled) {
+            outTx = start.X + dx * pawnT;
+            outTy = start.Y + dy * pawnT;
+            outTz = start.Z + dz * pawnT;
+            outPath.back() = {outTx, outTy, outTz, 3};
+        }
+    }
+}
+
+struct TaserProbeSnap {
+    bool valid = false;
+    FVector targetLoc{};
+    AActor* victim = nullptr;
+};
+
+static constexpr int kMaxTaserProbeSnaps = 4;
+
+static int ReadTaserProbesSnapshot(void* wepPtr, const ClassOffsets& wco, TaserProbeSnap outSnaps[kMaxTaserProbeSnaps]) {
+    for (int i = 0; i < kMaxTaserProbeSnaps; ++i) outSnaps[i] = {};
+    if (!IsValidPtr(wepPtr) || wco.offTaserProbes < 0 || wco.taserProbeArrayDim <= 0 || wco.taserProbeElemSize < 16) {
+        return 0;
+    }
+    const int n = std::min(wco.taserProbeArrayDim, kMaxTaserProbeSnaps);
+    const size_t totalBytes = static_cast<size_t>(n) * static_cast<size_t>(wco.taserProbeElemSize);
+    const auto* base = reinterpret_cast<const uint8_t*>(wepPtr) + wco.offTaserProbes;
+    if (!IsReadableRange(base, totalBytes)) return 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* elem = base + static_cast<size_t>(i) * static_cast<size_t>(wco.taserProbeElemSize);
+        FVector tl{};
+        std::memcpy(&tl, elem, sizeof(FVector)); // TaserProbeShot.TargetLocation is +0x00 across Vanilla/TSS/SEF/FR/FRTE/FRTE2
+        AActor* vic = nullptr;
+        std::memcpy(&vic, elem + 12, sizeof(AActor*)); // TaserProbeShot.Victim is +0x0C across all versions
+        if (std::isfinite(tl.X) && std::isfinite(tl.Y) && std::isfinite(tl.Z)) {
+            outSnaps[i].valid = true;
+            outSnaps[i].targetLoc = tl;
+            outSnaps[i].victim = IsValidPtr(vic) ? vic : nullptr;
+        }
+    }
+    return n;
+}
+
+// Engine-faithful non-penetrating 3D trace for Taser / Stingray / TaserShield / X12SG:
+// - Respects live weapon Range (336 Vanilla/TSS, 457 BTLA, 560 FR, 1000/2000/4000 FRTE/FRTE2)
+// - Zero penetration: stops at the nearest solid wall, cover, closed DoorModel, glass (bCanShootThroughGlass=false),
+//   enemy shield, OR live Pawn cylinder — never shoots through victims or closed doors!
+static void ComputeTaserPath3D(ULevel* level, AActor* shooter, const std::string& shooterId,
+                               const FVector& pos, float eyeH,
+                               float pitchRad, float yawRad, float maxRange,
+                               const FVector* authoritativeHit, AActor* knownVictim,
+                               float& outTx, float& outTy, float& outTz) {
+    const FVector start{pos.X, pos.Y, pos.Z + eyeH};
+    const float cp = std::cos(pitchRad);
+    float dx = cp * std::cos(yawRad);
+    float dy = cp * std::sin(yawRad);
+    float dz = std::sin(pitchRad);
+
+    // 1. Authoritative engine Taser.probes[i].TargetLocation (exact hit point + range + non-penetration!)
+    if (authoritativeHit &&
+        std::isfinite(authoritativeHit->X) && std::isfinite(authoritativeHit->Y) && std::isfinite(authoritativeHit->Z)) {
+        outTx = authoritativeHit->X;
+        outTy = authoritativeHit->Y;
+        outTz = authoritativeHit->Z;
+        return;
+    }
+
+    // 2. Synchronous ReactToBeingTased victim hit (e.g. FRTE X12SG rounds where cartridge >= 2):
+    //    Aim directly at victim's chest surface and stop there (or at any closer solid wall/obstacle).
+    float maxDist = maxRange;
+    if (IsValidPtr(knownVictim) && g_fnGetClass) {
+        UClass* vcls = g_fnGetClass(reinterpret_cast<const UObject*>(knownVictim));
+        if (IsValidPtr(vcls)) {
+            const auto& vco = GetClassOffsets(vcls);
+            const FVector vloc = ReadVec(knownVictim, vco.offLoc);
+            if (std::isfinite(vloc.X) && std::isfinite(vloc.Y) && std::isfinite(vloc.Z)) {
+                const float tx = vloc.X - start.X;
+                const float ty = vloc.Y - start.Y;
+                const float tz = (vloc.Z + 28.0f) - start.Z;
+                const float vd = std::sqrt(tx * tx + ty * ty + tz * tz);
+                if (vd >= 2.0f && vd <= maxRange + 96.0f) {
+                    dx = tx / vd;
+                    dy = ty / vd;
+                    dz = tz / vd;
+                    const float surfDist = (vd > 24.0f) ? (vd - 14.0f) : vd;
+                    maxDist = std::min(maxRange, std::max(4.0f, surfDist));
+                }
+            }
+        }
+    }
+
+    float bestDist = maxDist;
+    outTx = start.X + dx * bestDist;
+    outTy = start.Y + dy * bestDist;
+    outTz = start.Z + dz * bestDist;
+
+    // 3. Non-penetrating world/door/glass/shield trace (skipping skeletal SwatDoor, hidden volumes, own Hands/Shield)
+    if (g_cfg.recordFireTracers && g_fnSingleLineCheck && IsValidPtr(level)) {
+        FVector curStart = start;
+        AActor* curIgnore = shooter;
+        float traveled = 0.0f;
+        const FVector zeroExt{0.0f, 0.0f, 0.0f};
+        for (int hop = 0; hop < 6 && traveled < maxDist - 2.0f; ++hop) {
+            const float rem = maxDist - traveled;
+            const FVector end{curStart.X + dx * rem, curStart.Y + dy * rem, curStart.Z + dz * rem};
+            FCheckResult hit{};
+            hit.Time = 1.0f;
+            const int32_t clear = g_fnSingleLineCheck(level, &hit, curIgnore, &end, &curStart, kTraceFlagsTaserWorld, zeroExt);
+            if (clear == 0 && hit.Time < 1.0f &&
+                std::isfinite(hit.Location.X) && std::isfinite(hit.Location.Y) && std::isfinite(hit.Location.Z)) {
+                const float segDist = std::max(0.0f, hit.Time * rem);
+                if (IsValidPtr(hit.Actor) && IsTaserTraceIgnoredActor(hit.Actor, shooter)) {
+                    const float stepPast = 4.0f;
+                    traveled += segDist + stepPast;
+                    curStart = {hit.Location.X + dx * stepPast, hit.Location.Y + dy * stepPast, hit.Location.Z + dz * stepPast};
+                    curIgnore = hit.Actor;
+                    continue;
+                }
+                bestDist = traveled + segDist;
+                outTx = hit.Location.X;
+                outTy = hit.Location.Y;
+                outTz = hit.Location.Z;
+                break;
+            }
+            break;
+        }
+    }
+
+    // 4. Stop at the nearest live Pawn hit along the non-penetrating ray (if no explicit knownVictim already capped it)
+    if (!IsValidPtr(knownVictim) && bestDist > 8.0f) {
+        const float bestPawnT = FindNearestLivePawnHitOnRay(shooterId, start, dx, dy, dz, bestDist);
+        if (bestPawnT < bestDist) {
+            bestDist = bestPawnT;
+            outTx = start.X + dx * bestDist;
+            outTy = start.Y + dy * bestDist;
+            outTz = start.Z + dz * bestDist;
+        }
     }
 }
 
@@ -5266,7 +5527,7 @@ static void ComputeBallisticArc3D(ULevel* level, AActor* shooter, const FVector&
     constexpr float kGravityZ = -1500.0f;
     constexpr float kDt = 0.025f;
     constexpr int kMaxSteps = 140; // up to 3.5s flight
-    const float spd = (muzzleSpeed >= 200.0f && muzzleSpeed <= 8000.0f) ? muzzleSpeed : 3000.0f;
+    const float spd = (muzzleSpeed >= 200.0f && muzzleSpeed <= 100000.0f) ? muzzleSpeed : 3000.0f;
     FVector cur = start;
     FVector vel{dirX * spd, dirY * spd, dirZ * spd};
     outTx = start.X + dirX * std::min(maxRange, 450.0f);
@@ -5362,7 +5623,7 @@ static bool TryBuildBulletPathFromAmmoImpacts(ULevel* level, const std::string& 
     // SniperViewport allows wider margin in case player closes viewport right after firing)
     const float f0x = pts[0].X - muzzle.X, f0y = pts[0].Y - muzzle.Y, f0z = pts[0].Z - muzzle.Z;
     const float d0 = vecLen(f0x, f0y, f0z);
-    if (d0 < 4.0f || d0 > (isSniper ? 16000.0f : 9000.0f)) return false;
+    if (d0 < 4.0f || d0 > 100000.0f) return false;
     const float dot0 = (f0x * ax + f0y * ay + f0z * az) / d0;
     if (dot0 < (isSniper ? 0.35f : 0.65f)) return false;
 
@@ -7866,7 +8127,9 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
                                   void* wepPtr, const ClassOffsets& wco, const std::string& wepName,
                                   const std::string& effGadget, int32_t tMs,
                                   const FVector* explicitStart = nullptr, const FVector* explicitEnd = nullptr,
-                                  std::vector<FVector>* outRawImpacts = nullptr) {
+                                  std::vector<FVector>* outRawImpacts = nullptr,
+                                  const FVector* authoritativeTaserHit = nullptr,
+                                  AActor* knownTaserVictim = nullptr) {
     if (outRawImpacts) outRawImpacts->clear();
     float pitchDeg = 0.0f, yawDeg = fallbackYawDeg, eyeH = 56.0f;
     ReadShooterAim3D(shooter, oco, fallbackYawDeg, pitchDeg, yawDeg, eyeH);
@@ -7931,13 +8194,30 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
         }
     }
     const bool allowDoorPen = WeaponCanPenetrateDoors(wepPtr, wco, resolvedGadget);
+    const bool allowGlassPen = WeaponCanShootThroughGlass(wepPtr, wco, resolvedGadget);
 
     if (resolvedGadget == "pepper_spray") {
         fev.type = "pepper_spray"; fev.gadget = "pepper_spray";
-        const float spRange = readLiveRange(60.0f, 1000.0f, 300.0f);
-        fev.angleDeg = 34.0f; fev.duration = 1.2f;
+        const float spRange = readLiveRange(40.0f, 5000.0f, 300.0f);
+        // Real PepperSpray::TraceFire() tests PointWithinInfiniteCone(..., 2 * GetAimError()):
+        // Vanilla/TSS = 28..34 deg (crouch/stand/walk/run), FRTE/FRTE2 = 16 deg (StandingAimError=8.0)!
+        float halfConeDeg = 17.0f;
+        if (IsValidPtr(wepPtr)) {
+            float liveAe = -1.0f;
+            if (wco.offAimError >= 0) {
+                const float ae = ReadFloat(wepPtr, wco.offAimError);
+                if (std::isfinite(ae) && ae >= 1.0f && ae <= 60.0f) liveAe = ae;
+            }
+            if (liveAe < 0.0f && wco.offStandingAimError >= 0) {
+                const float sae = ReadFloat(wepPtr, wco.offStandingAimError);
+                if (std::isfinite(sae) && sae >= 1.0f && sae <= 60.0f) liveAe = sae;
+            }
+            if (liveAe > 0.0f) halfConeDeg = liveAe;
+        }
+        fev.angleDeg = std::clamp(halfConeDeg * 2.0f, 6.0f, 90.0f);
+        fev.duration = 1.2f;
         std::vector<BulletPathNode> tmpPath;
-        ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, spRange, false, tmpPath, fev.tx, fev.ty, fev.tz);
+        ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, spRange, false, tmpPath, fev.tx, fev.ty, fev.tz, false);
         fev.hasEnd = true;
         // 3D pitch & floor/ceiling projection: spraying down at the floor shortens the 2D cone accurately!
         const float horizHit = std::hypot(fev.tx - loc.X, fev.ty - loc.Y);
@@ -7950,11 +8230,11 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
         fev.type = "pepper_ball"; fev.gadget = "pepper_ball";
         fev.radius = g_sess.cachedPepperBallRad;
         fev.duration = g_sess.cachedPepperBallDur;
-        const float pbRange = readLiveRange(100.0f, 5000.0f, 4000.0f);
+        const float pbRange = readLiveRange(60.0f, 100000.0f, 4000.0f);
         float muzzleVel = 4000.0f;
         if (IsValidPtr(wepPtr) && wco.offMuzzleVelocity >= 0) {
             const float mv = ReadFloat(wepPtr, wco.offMuzzleVelocity);
-            if (mv >= 400.0f && mv <= 12000.0f) muzzleVel = mv;
+            if (mv >= 200.0f && mv <= 100000.0f) muzzleVel = mv;
         }
         const float cp = std::cos(pitchRad);
         ComputeBallisticArc3D(level, shooter, launchStart,
@@ -7966,27 +8246,44 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
     } else if (resolvedGadget == "taser") {
         fev.type = "taser"; fev.gadget = "taser";
         g_sess.lastTaserFireMs[actorId] = tMs;
-        const float tRange = readLiveRange(100.0f, 2500.0f, 336.0f);
+        // Real engine Taser/Stingray/X12SG Range spans 336 (Vanilla/TSS), 457 (BTLA), 560 (FR), 1000/2000/4000 (FRTE/FRTE2)!
+        const float tRange = readLiveRange(40.0f, 100000.0f, 336.0f);
         fev.radius = tRange;
-        std::vector<BulletPathNode> tmpPath;
-        ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, tRange, false, tmpPath, fev.tx, fev.ty, fev.tz);
+        if (!authoritativeTaserHit && !wco.isTaserClass) {
+            // Custom non-Taser mod weapon classified as stun gun: prefer authoritative first Ammo impact (no penetration!)
+            std::vector<BulletPathNode> tmpPath;
+            if (TryBuildBulletPathFromAmmoImpacts(level, actorId, wepPtr, wco.isShotgun, false,
+                                                  muzzle, pitchRad, yawRad,
+                                                  tmpPath, fev.tx, fev.ty, fev.tz, false, outRawImpacts) &&
+                tmpPath.size() >= 2) {
+                fev.tx = tmpPath[1].x;
+                fev.ty = tmpPath[1].y;
+                fev.tz = tmpPath[1].z;
+                fev.bulletPath.clear();
+                fev.hasEnd = true;
+                return fev;
+            }
+        }
+        ComputeTaserPath3D(level, shooter, actorId, loc, eyeH, pitchRad, yawRad, tRange,
+                           authoritativeTaserHit, knownTaserVictim, fev.tx, fev.ty, fev.tz);
+        fev.bulletPath.clear();
         fev.hasEnd = true;
     } else if (resolvedGadget == "rpg") {
         fev.type = "rpg_fire"; fev.gadget = "rpg";
-        const float rpgRange = readLiveRange(200.0f, 6000.0f, 4000.0f);
+        const float rpgRange = readLiveRange(100.0f, 100000.0f, 4000.0f);
         std::vector<BulletPathNode> tmpPath;
-        ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, rpgRange, false, tmpPath, fev.tx, fev.ty, fev.tz);
+        ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, rpgRange, false, tmpPath, fev.tx, fev.ty, fev.tz, true, actorId);
         fev.hasEnd = true;
     } else if (resolvedGadget == "suicide_vest") {
         fev.type = "suicide_trigger"; fev.gadget = "suicide_vest";
-        fev.radius = readLiveRange(60.0f, 1500.0f, 250.0f);
+        fev.radius = readLiveRange(60.0f, 5000.0f, 250.0f);
     } else if (resolvedGadget == "gl") {
         fev.type = "gl_fire"; fev.gadget = "gl";
-        const float glRange = readLiveRange(200.0f, 6000.0f, 3000.0f);
+        const float glRange = readLiveRange(100.0f, 100000.0f, 3000.0f);
         float muzzleVel = 3000.0f;
         if (IsValidPtr(wepPtr) && wco.offMuzzleVelocity >= 0) {
             const float mv = ReadFloat(wepPtr, wco.offMuzzleVelocity);
-            if (mv >= 200.0f && mv <= 8000.0f) muzzleVel = mv;
+            if (mv >= 200.0f && mv <= 100000.0f) muzzleVel = mv;
         }
         const float cp = std::cos(pitchRad);
         ComputeBallisticArc3D(level, shooter, launchStart,
@@ -8004,24 +8301,26 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
         }
     } else if (resolvedGadget == "breach") {
         fev.type = "fire"; fev.gadget = "breach";
-        const float brRange = readLiveRange(60.0f, 800.0f, 220.0f);
+        // Vanilla/TSS BreachingSG Range=82; FR&BFHLR/FRTE/FRTE2/BTLA BreachingSG Range=4000!
+        const float brRange = readLiveRange(40.0f, 100000.0f, 220.0f);
         if (!TryBuildBulletPathFromAmmoImpacts(level, actorId, wepPtr, true, false, muzzle, pitchRad, yawRad,
                                                fev.bulletPath, fev.tx, fev.ty, fev.tz, false, outRawImpacts)) {
             ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, brRange, false,
-                                fev.bulletPath, fev.tx, fev.ty, fev.tz);
+                                fev.bulletPath, fev.tx, fev.ty, fev.tz, allowGlassPen, actorId);
         }
         fev.hasEnd = true;
     } else {
         const bool isSniper = (oco.isSniperPawn || wco.isSniperRifle || resolvedGadget == "sniper");
         fev.type = "fire";
         if (isSniper) fev.gadget = "sniper";
-        const float wRange = readLiveRange(20.0f, isSniper ? 16000.0f : 6000.0f, isSniper ? 4500.0f : 2200.0f);
+        // Covers Vanilla/TSS (1536..4000), FRTE HK33 (10000), SSF (16000..32000), 11-99/Remake (40000..90000)
+        const float wRange = readLiveRange(20.0f, 100000.0f, isSniper ? 4500.0f : 2200.0f);
         const bool fromAmmo = TryBuildBulletPathFromAmmoImpacts(level, actorId, wepPtr, wco.isShotgun, allowDoorPen,
                                                                 muzzle, pitchRad, yawRad,
                                                                 fev.bulletPath, fev.tx, fev.ty, fev.tz, isSniper, outRawImpacts);
         if (!fromAmmo) {
             ComputeTracerPath3D(level, shooter, loc, eyeH, pitchRad, yawRad, wRange, allowDoorPen,
-                                fev.bulletPath, fev.tx, fev.ty, fev.tz);
+                                fev.bulletPath, fev.tx, fev.ty, fev.tz, allowGlassPen, actorId);
         } else if (isSniper && fev.bulletPath.size() >= 2) {
             // Re-sync sniper fire yaw/pitch directly to the authoritative engine impact ray!
             const float dx = fev.bulletPath[1].x - muzzle.X;
@@ -13261,7 +13560,26 @@ struct PendingFrSuspectFire {
     int64_t qpcBefore = 0;
 };
 
-static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms, PendingFrSuspectFire& outPending) {
+struct PendingTaserFire {
+    bool active = false;
+    UObject* wepObj = nullptr;
+    AActor* owner = nullptr;
+    std::string actorId;
+    std::string wepName;
+    std::string effGadget;
+    FVector loc{};
+    float yawDeg = 0.0f;
+    int32_t tMs = 0;
+    int preProbeCount = 0;
+    TaserProbeSnap preProbes[kMaxTaserProbeSnaps]{};
+};
+
+static int32_t g_activeTaserCaptureDepth = 0;
+static AActor* g_activeTaserVictim = nullptr;
+
+static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
+                                      PendingFrSuspectFire& outPending,
+                                      PendingTaserFire& outPendingTaser) {
     if (!g_sess.arch || !IsValidPtr(self) || !IsValidPtr(fn) || !g_fnGetName || !g_fnGetClass) return;
     if (IsCurrentLevelChanging()) return;
 
@@ -13874,10 +14192,14 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         return;
     }
 
-    // 1d. Universal Taser ROE catch (ReactToBeingTased — covers Hostages, AI Officers & Vanilla/TSS where PawnTased doesn't exist!)
-    if (isReactTased && g_sess.arch->isCoop) {
+    // 1d. Universal Taser victim capture (SP / CO-OP / PVP) + CO-OP Taser ROE catch (ReactToBeingTased)
+    if (isReactTased) {
         const auto& vco = GetClassOffsets(objCls);
-        if (vco.isSwatHostage || vco.isSwatOfficer || vco.isSwatPlayer || vco.isSwatEnemy) {
+        if (g_activeTaserCaptureDepth > 0 &&
+            (vco.isSwatHostage || vco.isSwatOfficer || vco.isSwatPlayer || vco.isSwatEnemy)) {
+            g_activeTaserVictim = reinterpret_cast<AActor*>(self);
+        }
+        if (g_sess.arch->isCoop && (vco.isSwatHostage || vco.isSwatOfficer || vco.isSwatPlayer || vco.isSwatEnemy)) {
             AActor* victim = reinterpret_cast<AActor*>(self);
             AActor* rawAtk = readFirstParmActor();
             AActor* atkPawn = nullptr;
@@ -14435,6 +14757,22 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             }
         }
 
+        // Defer Taser::TraceFire (Taser / Stingray / TaserShield / X12SG) until immediately AFTER g_origProcessEvent
+        // so we can read the authoritative engine probes[i].TargetLocation & synchronous ReactToBeingTased victim!
+        if (isTraceFire && (effGadget == "taser" || wco.isTaserClass)) {
+            outPendingTaser.active = true;
+            outPendingTaser.wepObj = self;
+            outPendingTaser.owner = owner;
+            outPendingTaser.actorId = actorId;
+            outPendingTaser.wepName = std::move(wepName);
+            outPendingTaser.effGadget = "taser";
+            outPendingTaser.loc = loc;
+            outPendingTaser.yawDeg = yawDeg;
+            outPendingTaser.tMs = tMs;
+            outPendingTaser.preProbeCount = ReadTaserProbesSnapshot(self, wco, outPendingTaser.preProbes);
+            return;
+        }
+
         FVector bfStart{}, bfEnd{};
         const FVector* pBfStart = nullptr;
         const FVector* pBfEnd = nullptr;
@@ -14513,15 +14851,122 @@ static int32_t __attribute__((thiscall)) DetourFarMoveActor(
 
 static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunction* fn, void* parms, void* result) {
     PendingFrSuspectFire pendingFrShot{};
+    PendingTaserFire pendingTaser{};
     if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
         g_inRecorder = true;
         GuardedRun("UObject::ProcessEvent", [&]() {
-            HandleProcessEventInstant(self, fn, parms, pendingFrShot);
+            HandleProcessEventInstant(self, fn, parms, pendingFrShot, pendingTaser);
         });
         g_inRecorder = false;
     }
+    const bool trackTaserCap = pendingTaser.active;
+    if (trackTaserCap) {
+        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
+        ++g_activeTaserCaptureDepth;
+    }
     if (g_origProcessEvent) {
         g_origProcessEvent(self, fn, parms, result);
+    }
+    AActor* capturedTaserVictim = nullptr;
+    if (trackTaserCap) {
+        capturedTaserVictim = g_activeTaserVictim;
+        if (g_activeTaserCaptureDepth > 0) --g_activeTaserCaptureDepth;
+        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
+    }
+    if (pendingTaser.active && !g_inRecorder &&
+        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {
+        g_inRecorder = true;
+        GuardedRun("UObject::ProcessEventPostTaser", [&]() {
+            if (IsValidPtr(pendingTaser.owner) && IsValidPtr(pendingTaser.wepObj) && g_fnGetClass) {
+                UClass* ocls = g_fnGetClass(reinterpret_cast<const UObject*>(pendingTaser.owner));
+                UClass* wcls = g_fnGetClass(pendingTaser.wepObj);
+                if (IsValidPtr(ocls) && IsValidPtr(wcls)) {
+                    const auto& oco = GetClassOffsets(ocls);
+                    const auto& wco = GetClassOffsets(wcls);
+                    float tRange = 336.0f;
+                    if (wco.offWepRange >= 0) {
+                        const float r = ReadFloat(pendingTaser.wepObj, wco.offWepRange);
+                        if (r >= 40.0f && r <= 100000.0f) tRange = r;
+                    }
+                    float pitchDeg = 0.0f, aimYawDeg = pendingTaser.yawDeg, eyeH = 56.0f;
+                    ReadShooterAim3D(pendingTaser.owner, oco, pendingTaser.yawDeg, pitchDeg, aimYawDeg, eyeH);
+                    const FVector muzzle{pendingTaser.loc.X, pendingTaser.loc.Y, pendingTaser.loc.Z + eyeH};
+                    const float kDeg2Rad = 3.14159265358979323846f / 180.0f;
+                    const float cp = std::cos(pitchDeg * kDeg2Rad);
+                    const float ax = cp * std::cos(aimYawDeg * kDeg2Rad);
+                    const float ay = cp * std::sin(aimYawDeg * kDeg2Rad);
+                    const float az = std::sin(pitchDeg * kDeg2Rad);
+
+                    // Select authoritative engine hit point from post-TraceFire Taser.probes[0..N-1]
+                    TaserProbeSnap postProbes[kMaxTaserProbeSnaps]{};
+                    const int postN = ReadTaserProbesSnapshot(pendingTaser.wepObj, wco, postProbes);
+                    FVector authHit{};
+                    bool hasAuthHit = false;
+                    int bestPrio = -1;
+                    float bestDist = 1e9f;
+                    for (int i = 0; i < postN; ++i) {
+                        if (!postProbes[i].valid) continue;
+                        const FVector& tl = postProbes[i].targetLoc;
+                        const float vx = tl.X - muzzle.X, vy = tl.Y - muzzle.Y, vz = tl.Z - muzzle.Z;
+                        const float dist = std::sqrt(vx * vx + vy * vy + vz * vz);
+                        if (dist < 4.0f || dist > tRange + 96.0f) continue;
+                        const float dot = (vx * ax + vy * ay + vz * az) / dist;
+                        if (dot < 0.45f) continue;
+
+                        bool changed = (i >= pendingTaser.preProbeCount) || !pendingTaser.preProbes[i].valid;
+                        if (!changed) {
+                            const FVector& oldTl = pendingTaser.preProbes[i].targetLoc;
+                            const float dMove = std::sqrt(
+                                (tl.X - oldTl.X) * (tl.X - oldTl.X) +
+                                (tl.Y - oldTl.Y) * (tl.Y - oldTl.Y) +
+                                (tl.Z - oldTl.Z) * (tl.Z - oldTl.Z));
+                            if (dMove > 0.25f || postProbes[i].victim != pendingTaser.preProbes[i].victim) {
+                                changed = true;
+                            }
+                        }
+                        if (!changed && postProbes[i].victim == nullptr) continue;
+
+                        int prio = 1; // fresh miss / air endpoint
+                        if (IsValidPtr(capturedTaserVictim) && postProbes[i].victim == capturedTaserVictim) {
+                            prio = 4; // exact hit on the synchronously tased victim!
+                        } else if (IsValidPtr(postProbes[i].victim)) {
+                            UClass* vcls = g_fnGetClass(reinterpret_cast<const UObject*>(postProbes[i].victim));
+                            if (IsValidPtr(vcls)) {
+                                const auto& vco = GetClassOffsets(vcls);
+                                if (vco.isSwatEnemy || vco.isSwatPlayer || vco.isSwatOfficer || vco.isSwatHostage) {
+                                    prio = 3; // hit pawn (including FRTE2 ceramic-blocked probe!)
+                                } else {
+                                    prio = 2; // hit solid geometry / closed door / glass / shield
+                                }
+                            } else {
+                                prio = 2;
+                            }
+                        }
+                        if (prio > bestPrio || (prio == bestPrio && dist < bestDist)) {
+                            bestPrio = prio;
+                            bestDist = dist;
+                            authHit = tl;
+                            hasAuthHit = true;
+                        }
+                    }
+
+                    std::vector<FVector> rawImpacts;
+                    ReplayEvent fev = BuildFireEvent(
+                        g_sess.level, pendingTaser.owner, oco, pendingTaser.actorId,
+                        pendingTaser.loc, pendingTaser.yawDeg, pendingTaser.wepObj, wco,
+                        pendingTaser.wepName, pendingTaser.effGadget, pendingTaser.tMs,
+                        nullptr, nullptr, &rawImpacts,
+                        hasAuthHit ? &authHit : nullptr, capturedTaserVictim);
+                    if (!fev.type.empty()) {
+                        RecordNonLethalShotIfNeeded(pendingTaser.tMs, pendingTaser.actorId,
+                                                    pendingTaser.wepObj, wco, pendingTaser.wepName,
+                                                    pendingTaser.effGadget, fev, rawImpacts);
+                        g_sess.arch->events.push_back(std::move(fev));
+                    }
+                }
+            }
+        });
+        g_inRecorder = false;
     }
     if (pendingFrShot.active && !g_inRecorder &&
         g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {

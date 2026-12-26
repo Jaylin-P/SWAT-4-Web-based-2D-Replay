@@ -91,6 +91,13 @@
       rosterHeaderTitle: "Click to collapse or expand unit list",
       feedTitle: "Tactical Event Feed (Click to Seek)",
       feedHeaderTitle: "Click to collapse or expand event feed",
+      mobTabUnits: "Units",
+      mobTabFeed: "Events",
+      mobSideCollapse: "Collapse bottom panel",
+      mobSideExpand: "Expand bottom panel",
+      splitterTitle: "Drag to resize Units / Event Feed split (double-click to reset 50/50)",
+      feedAutoManual: (sec) => `Manual · ${sec}s`,
+      feedAutoManualTitle: "Auto-follow paused while browsing; resumes 10s after scrolling stops (click to jump live now)",
       play: "Play",
       pause: "Pause",
       stepBack5Title: "Rewind 5 seconds",
@@ -304,6 +311,13 @@
       rosterHeaderTitle: "点击折叠或展开玩家列表",
       feedTitle: "战术事件流（点击跳转）",
       feedHeaderTitle: "点击折叠或展开战术事件流",
+      mobTabUnits: "单位状态",
+      mobTabFeed: "战术事件流",
+      mobSideCollapse: "收起底栏",
+      mobSideExpand: "展开底栏",
+      splitterTitle: "拖拽调整单位栏与战术事件流高度比例（双击重置为 50/50）",
+      feedAutoManual: (sec) => `手动浏览 · ${sec}s`,
+      feedAutoManualTitle: "手动滚动已暂停自动跟随，停止滚动 10 秒后自动恢复；点击立即回到当前最新事件",
       play: "播放",
       pause: "暂停",
       stepBack5Title: "后退 5 秒",
@@ -491,11 +505,11 @@
     { key: "weapons", zh: "武器与近战", en: "Weapons & Melee" },
   ];
 
-  // Labels paired strictly in the exact DOM order of the 67 SVG legend items
+  // Labels paired strictly in the exact DOM order of the 69 SVG legend items
   const LEGEND_LABELS_EN = [
-    // Units & Status (23)
+    // Units & Status (25)
     "SWAT (Blue)", "SWAT (Red)", "Sniper (Sierra)", "Allied NPC", "Squad Leader",
-    "VIP", "Suspect", "High-Threat (Vest/RPG/GL)", "Hostage", "Arrested/Rescued",
+    "VIP", "Suspect", "High-Threat (Vest/RPG/GL)", "Hostage", "Suspect Surrendered", "Hostage Compliant", "Arrested/Rescued",
     "KIA", "Incapacitated", "Unreported (incl. Downed)", "Reported", "EMT Evacuated",
     "Lean (Blue) / Peek (Purple)", "Free Look", "Officer Shout", "ROE Violation", "Reclaim / Share Gear", "Team Switch", "Join / Leave Server", "Spectator",
     // Walls & Doors (9)
@@ -515,9 +529,9 @@
   ];
 
   const LEGEND_LABELS_ZH = [
-    // 单位与状态 (23)
+    // 单位与状态 (25)
     "SWAT(蓝队)", "SWAT(红队)", "狙击手(Sierra)", "友方NPC", "小队队长",
-    "VIP", "嫌犯", "高危嫌犯(自爆/RPG/榴弹)", "人质", "被捕/解救",
+    "VIP", "嫌犯", "高危嫌犯(自爆/RPG/榴弹)", "人质", "嫌犯投降", "人质顺从", "被捕/解救",
     "阵亡", "重伤倒地", "未汇报(含倒地队友)", "已汇报", "EMT转运",
     "侧身(蓝)/侧头(紫)探出", "自由转头", "警员喊话", "违反ROE", "回收/给予/收到装备", "切换阵营", "加入/离场", "观察者",
     // 建筑与门 (9)

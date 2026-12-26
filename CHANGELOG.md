@@ -7,6 +7,21 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ---
 
+## [2026-12-26]
+
+### Added
+- Smart auto-follow state machine for the Tactical Event Feed: automatically tracks the latest active event during playback, suspends auto-tracking on manual scrolling (automatically resuming 10 seconds after scrolling stops), allows free unrestricted browsing while paused, and immediately snaps back to the current timeline event when playback resumes.
+
+### Changed
+- Improved web player taser visual effects: draws perpendicular zigzag electric arcs with distance-adaptive segment counts, plus an electric impact spark ring at the exact hit point and cross-floor arrow indicators.
+- Refactored the desktop and mobile layout of the "Units & Status" and "Tactical Event Feed" panels for better visibility and interaction (balanced 50/50 resizable desktop split and mobile tabbed bottom drawer for normal and fullscreen views).
+- Added and refined legend items (split Suspect Surrendered and Hostage Compliant icons, plus taser impact spark icon).
+
+### Fixed
+- Re-audited and corrected recorder-side weapon attribute matching rules, fixing issues where certain weapons did not reflect their true in-game range and properties.
+
+---
+
 ## [2026-12-25]
 
 ### Added
