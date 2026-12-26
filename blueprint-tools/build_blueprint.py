@@ -294,11 +294,93 @@ def detect_hybrid_floors(cells, grid_step=12.0, layer_bin=72.0, doors=None):
                     m1_peaks = keep_peaks
 
     if not use_relative:
+        # Pass 4: Stairwell Mid-Landing Plateau-Avoiding Split Refinement (exact parity with replay-player.js)
+        m1_splits = [round((m1_peaks[i] + m1_peaks[i + 1]) * 0.5, 1) for i in range(len(m1_peaks) - 1)]
+        if m1_splits:
+            z_hist1 = Counter(int(round(float(c[2]))) for c in cells)
+
+            def _count_stacked_coll(bnds):
+                cc = 0
+                for _, zs in stacked_cols:
+                    for j in range(len(zs) - 1):
+                        if _find_fl(zs[j], bnds) == _find_fl(zs[j + 1], bnds):
+                            cc += 1
+                            break
+                return cc
+
+            def _pick_valley(lo_z, hi_z, def_z):
+                best_z, best_sc = def_z, 1e18
+                for z in range(lo_z, hi_z + 1):
+                    sc = z_hist1.get(z, 0) + 0.25 * (z_hist1.get(z - 1, 0) + z_hist1.get(z + 1, 0))
+                    if sc < best_sc or (sc == best_sc and abs(z - def_z) < abs(best_z - def_z)):
+                        best_sc = sc
+                        best_z = z
+                return round(best_z + 0.5, 1)
+
+            for i in range(len(m1_splits)):
+                p_lo, p_hi = m1_peaks[i], m1_peaks[i + 1]
+                mid = m1_splits[i]
+                span = p_hi - p_lo
+                if span < 160.0:
+                    continue
+                max_shift = min(38.0, span * 0.20)
+                z_lo_s, z_hi_s = int(math.floor(mid - 14.0)), int(math.floor(mid + 14.0))
+                best_z0, best_w = None, 0
+                for zc in range(z_lo_s, z_hi_s + 1):
+                    w = sum(z_hist1.get(zc + dz, 0) for dz in range(-4, 5))
+                    if w > best_w:
+                        best_w = w
+                        best_z0 = zc
+                if best_z0 is None or best_w < 100:
+                    continue
+                win_vals = sorted((z_hist1.get(best_z0 + dz, 0) for dz in range(-4, 5)), reverse=True)
+                if sum(win_vals[:3]) < best_w * 0.60:
+                    continue
+                p_min = p_max = best_z0
+                while True:
+                    ext_min = next((z for z in range(p_min - 4, p_min) if z_hist1.get(z, 0) >= 12), None)
+                    if ext_min is not None and (p_max - ext_min) <= 18:
+                        p_min = ext_min
+                    else:
+                        break
+                while True:
+                    ext_max = next((z for z in range(p_max + 4, p_max, -1) if z_hist1.get(z, 0) >= 12), None)
+                    if ext_max is not None and (ext_max - p_min) <= 18:
+                        p_max = ext_max
+                    else:
+                        break
+                if not (p_min - 4.0 <= mid <= p_max + 4.0):
+                    continue
+                cand_above = _pick_valley(p_max + 2, p_max + 10, p_max + 6)
+                cand_below = _pick_valley(p_min - 10, p_min - 2, p_min - 6)
+                ok_above = (abs(cand_above - mid) <= max_shift) and ((p_hi - cand_above) >= 48.0)
+                ok_below = (abs(cand_below - mid) <= max_shift) and ((cand_below - p_lo) >= 48.0)
+                cur_coll = _count_stacked_coll(m1_splits)
+                cands = []
+                if ok_above:
+                    trial = list(m1_splits); trial[i] = cand_above
+                    nc = _count_stacked_coll(trial)
+                    if nc <= cur_coll:
+                        cands.append((nc, cand_above, 0))
+                if ok_below:
+                    trial = list(m1_splits); trial[i] = cand_below
+                    nc = _count_stacked_coll(trial)
+                    if nc <= cur_coll:
+                        cands.append((nc, cand_below, 1))
+                if not cands:
+                    continue
+                lo_cnt = sum(z_hist1.get(z, 0) for z in range(p_min, p_max + 1) if z < mid)
+                hi_cnt = sum(z_hist1.get(z, 0) for z in range(p_min, p_max + 1) if z >= mid)
+                pref = 0 if lo_cnt >= hi_cnt else 1
+                cands.sort(key=lambda x: (x[0], 0 if x[2] == pref else 1, abs(x[1] - mid)))
+                if abs(cands[0][1] - mid) >= 1.5:
+                    m1_splits[i] = cands[0][1]
+
         m1_floors = []
         for i, pz in enumerate(m1_peaks):
             ord_idx = i + 1
-            zlo = round(z_min_all - 200.0, 1) if i == 0 else round((m1_peaks[i - 1] + pz) * 0.5, 1)
-            zhi = round(z_max_all + 200.0, 1) if i == len(m1_peaks) - 1 else round((pz + m1_peaks[i + 1]) * 0.5, 1)
+            zlo = round(z_min_all - 200.0, 1) if i == 0 else m1_splits[i - 1]
+            zhi = round(z_max_all + 200.0, 1) if i == len(m1_peaks) - 1 else m1_splits[i]
             m1_floors.append({
                 "id": f"L{ord_idx}",
                 "label": f"#{ord_idx}",

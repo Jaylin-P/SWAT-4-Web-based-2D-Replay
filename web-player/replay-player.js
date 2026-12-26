@@ -367,12 +367,115 @@
       }
     }
 
+    // Pass 4: Stairwell Mid-Landing Plateau-Avoiding Split Refinement (global_z only)
+    // Switchback staircases in UE2 commonly place their mid-landing right at the 50% arithmetic midpoint
+    // (e.g. SP-Carlyle -2069 vs mid -2068.9, SP-Hotel -368 vs mid -367.5), slicing a flat landing or its 3-UU step lip
+    // across adjacent floors. Nudge splitZ into the nearest low-density stair gap outside the plateau, strictly
+    // minimizing stacked-column collisions (guaranteed never to increase collisions on any map).
+    const m1Splits = [];
+    for (let i = 0; i < m1Peaks.length - 1; i++) {
+      m1Splits.push(Math.round(((m1Peaks[i] + m1Peaks[i + 1]) * 0.5) * 10) / 10);
+    }
+    if (!useRelative && m1Splits.length > 0) {
+      const zHist1 = new Map();
+      for (let i = 0; i < cells.length; i++) {
+        const rz = Math.round(cells[i][2]);
+        zHist1.set(rz, (zHist1.get(rz) || 0) + 1);
+      }
+      const countStackedColl = (bnds) => {
+        let cc = 0;
+        for (let i = 0; i < stackedCols.length; i++) {
+          const zs = stackedCols[i][2];
+          for (let j = 0; j < zs.length - 1; j++) {
+            if (findFl(zs[j], bnds) === findFl(zs[j + 1], bnds)) { cc++; break; }
+          }
+        }
+        return cc;
+      };
+      const pickValley = (loZ, hiZ, defZ) => {
+        let bestZ = defZ, bestSc = Infinity;
+        for (let z = loZ; z <= hiZ; z++) {
+          const sc = (zHist1.get(z) || 0) + 0.25 * ((zHist1.get(z - 1) || 0) + (zHist1.get(z + 1) || 0));
+          if (sc < bestSc || (sc === bestSc && Math.abs(z - defZ) < Math.abs(bestZ - defZ))) {
+            bestSc = sc;
+            bestZ = z;
+          }
+        }
+        return Math.round((bestZ + 0.5) * 10) / 10;
+      };
+      for (let i = 0; i < m1Splits.length; i++) {
+        const pLo = m1Peaks[i], pHi = m1Peaks[i + 1];
+        const mid = m1Splits[i];
+        const span = pHi - pLo;
+        if (span < 160) continue;
+        const maxShift = Math.min(38.0, span * 0.20);
+        const zSearchLo = Math.floor(mid - 14), zSearchHi = Math.floor(mid + 14);
+        let bestZ0 = null, bestW = 0;
+        for (let zc = zSearchLo; zc <= zSearchHi; zc++) {
+          let w = 0;
+          for (let dz = -4; dz <= 4; dz++) w += (zHist1.get(zc + dz) || 0);
+          if (w > bestW) { bestW = w; bestZ0 = zc; }
+        }
+        if (bestZ0 === null || bestW < 100) continue;
+        const winVals = [];
+        for (let dz = -4; dz <= 4; dz++) winVals.push(zHist1.get(bestZ0 + dz) || 0);
+        winVals.sort((a, b) => b - a);
+        const top3 = (winVals[0] || 0) + (winVals[1] || 0) + (winVals[2] || 0);
+        if (top3 < bestW * 0.60) continue;
+        let pMin = bestZ0, pMax = bestZ0;
+        while (true) {
+          let extMin = null;
+          for (let z = pMin - 4; z < pMin; z++) {
+            if ((zHist1.get(z) || 0) >= 12) { extMin = z; break; }
+          }
+          if (extMin !== null && (pMax - extMin) <= 18) pMin = extMin;
+          else break;
+        }
+        while (true) {
+          let extMax = null;
+          for (let z = pMax + 4; z > pMax; z--) {
+            if ((zHist1.get(z) || 0) >= 12) { extMax = z; break; }
+          }
+          if (extMax !== null && (extMax - pMin) <= 18) pMax = extMax;
+          else break;
+        }
+        if (!(pMin - 4.0 <= mid && mid <= pMax + 4.0)) continue;
+        const candAbove = pickValley(pMax + 2, pMax + 10, pMax + 6);
+        const candBelow = pickValley(pMin - 10, pMin - 2, pMin - 6);
+        const okAbove = (Math.abs(candAbove - mid) <= maxShift) && ((pHi - candAbove) >= 48);
+        const okBelow = (Math.abs(candBelow - mid) <= maxShift) && ((candBelow - pLo) >= 48);
+        const curColl = countStackedColl(m1Splits);
+        const cands = [];
+        if (okAbove) {
+          const trial = m1Splits.slice(); trial[i] = candAbove;
+          const nc = countStackedColl(trial);
+          if (nc <= curColl) cands.push({ coll: nc, z: candAbove, side: 0 });
+        }
+        if (okBelow) {
+          const trial = m1Splits.slice(); trial[i] = candBelow;
+          const nc = countStackedColl(trial);
+          if (nc <= curColl) cands.push({ coll: nc, z: candBelow, side: 1 });
+        }
+        if (!cands.length) continue;
+        let loSideCnt = 0, hiSideCnt = 0;
+        for (let z = pMin; z <= pMax; z++) {
+          const cnt = zHist1.get(z) || 0;
+          if (z < mid) loSideCnt += cnt; else hiSideCnt += cnt;
+        }
+        const prefSide = (loSideCnt >= hiSideCnt) ? 0 : 1;
+        cands.sort((a, b) => (a.coll - b.coll) || ((a.side === prefSide ? 0 : 1) - (b.side === prefSide ? 0 : 1)) || (Math.abs(a.z - mid) - Math.abs(b.z - mid)));
+        if (Math.abs(cands[0].z - mid) >= 1.5) {
+          m1Splits[i] = cands[0].z;
+        }
+      }
+    }
+
     const m1Floors = m1Peaks.map((pz, i) => ({
       id: `L${i + 1}`,
       label: `#${i + 1}`,
       z_peak: Math.round(pz * 10) / 10,
-      z_min: i === 0 ? Math.round((zMinAll - 200) * 10) / 10 : Math.round(((m1Peaks[i - 1] + pz) * 0.5) * 10) / 10,
-      z_max: i === m1Peaks.length - 1 ? Math.round((zMaxAll + 200) * 10) / 10 : Math.round(((pz + m1Peaks[i + 1]) * 0.5) * 10) / 10,
+      z_min: i === 0 ? Math.round((zMinAll - 200) * 10) / 10 : m1Splits[i - 1],
+      z_max: i === m1Peaks.length - 1 ? Math.round((zMaxAll + 200) * 10) / 10 : m1Splits[i],
       svg_file: `floor_${i + 1}.svg`,
     }));
     const findM1Floor = (z) => {
@@ -1374,7 +1477,7 @@
     const floors = state.meta.floors;
     if (floors.length === 1) return 0;
     // Calibrated UE2 SWAT4 actor-origin heights above scanned floor surface:
-    // Standing Pawn ≈ +71 UU, Crouching Pawn ≈ +55 UU, SwatDoor/POI ≈ +80 UU, Ground/Grenade/Evidence ≈ +12..16 UU
+    // Standing Pawn = +72 UU, Crouching Pawn = +56 UU, SwatDoor/POI = +80 UU, Ground/Grenade/Evidence = +12..16 UU
     const off = (typeof zOff === "number") ? zOff : 64;
     const ez = Number(z || 0) - off;
     const hasXY = (typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y));
@@ -1443,7 +1546,7 @@
 
   function getUnitFloorIdx(u) {
     if (!u) return 0;
-    return getFloorIndexForZ(u.z, u.x, u.y, u.crouch ? 54 : 70);
+    return getFloorIndexForZ(u.z, u.x, u.y, u.crouch ? 56 : 72);
   }
 
   function getEventZOff(ev) {
@@ -5737,7 +5840,7 @@
     const resolveFireOriginPx = (ev, wx, wy, wz) => {
       const rawPt = worldToMapPx(wx, wy);
       const vis = ev && ev.actor ? playerVisualMap.get(ev.actor) : null;
-      if (vis && vis.hasPeek && vis.flIdx === getFloorIndexForZ(wz, wx, wy, vis.pl.crouch ? 54 : 70)) {
+      if (vis && vis.hasPeek && vis.flIdx === getFloorIndexForZ(wz, wx, wy, vis.pl.crouch ? 56 : 72)) {
         if (Math.hypot(wx - vis.pl.x, wy - vis.pl.y) <= 68) {
           return vis.drawPt;
         }
@@ -6542,7 +6645,7 @@
     // 4b. 玩家离场瞬态提示（已从玩家列表和地图移除，原地留 3 秒淡出虚线环与离场提示便于定位事件）
     if (shoutRoeStates && shoutRoeStates.leaveNotes && shoutRoeStates.leaveNotes.length) {
       for (const ln of shoutRoeStates.leaveNotes) {
-        const lnFl = getFloorIndexForZ(ln.z, ln.x, ln.y, 70);
+        const lnFl = getFloorIndexForZ(ln.z, ln.x, ln.y, 72);
         if (lnFl !== flIdx) continue;
         const ageL = Math.max(0, tMs - ln.startMs);
         const kL = Math.min(1, ageL / 3000);
@@ -6575,7 +6678,7 @@
     // 4c. 参战玩家转入观察者瞬态提示（原地留 3 秒淡出紫灰虚线环与进入观察者提示）
     if (shoutRoeStates && shoutRoeStates.specNotes && shoutRoeStates.specNotes.length) {
       for (const sn of shoutRoeStates.specNotes) {
-        const snFl = getFloorIndexForZ(sn.z, sn.x, sn.y, 70);
+        const snFl = getFloorIndexForZ(sn.z, sn.x, sn.y, 72);
         if (snFl !== flIdx) continue;
         const ageS = Math.max(0, tMs - sn.startMs);
         const kS = Math.min(1, ageS / 3000);
@@ -7145,8 +7248,8 @@
             ctx.save();
             // Connector line to target door/object
             const actTgtOff = (typeof act.tz === "number")
-              ? (act.kind === "defuse" ? 16 : ((act.kind === "arrest" || act.kind === "heal") ? 70 : 80))
-              : (pl.crouch ? 54 : 70);
+              ? (act.kind === "defuse" ? 16 : ((act.kind === "arrest" || act.kind === "heal") ? 72 : 80))
+              : (pl.crouch ? 56 : 72);
             if (typeof act.tx === "number" && typeof act.ty === "number" &&
                 getFloorIndexForZ(typeof act.tz === "number" ? act.tz : pl.z, act.tx, act.ty, actTgtOff) === flIdx) {
               const tp = worldToMapPx(act.tx, act.ty);
@@ -7272,7 +7375,7 @@
         ctx.save();
         // Brief dotted crimson-gold link to the victim on the same floor (first 1600ms)
         if (ageR < 1600 && typeof roeSt.tx === "number" && typeof roeSt.ty === "number") {
-          const tgtFl = (typeof roeSt.tz === "number") ? getFloorIndexForZ(roeSt.tz, roeSt.tx, roeSt.ty, 70) : flIdx;
+          const tgtFl = (typeof roeSt.tz === "number") ? getFloorIndexForZ(roeSt.tz, roeSt.tx, roeSt.ty, 72) : flIdx;
           if (tgtFl === flIdx) {
             const tp = worldToMapPx(roeSt.tx, roeSt.ty);
             const lf = Math.max(0, 1 - ageR / 1600);
@@ -7353,7 +7456,7 @@
           if (peerUnit && getUnitFloorIdx(peerUnit) === flIdx) {
             peerPx = worldToMapPx(peerUnit.x, peerUnit.y);
           } else if (typeof itemSt.tx === "number" && typeof itemSt.ty === "number") {
-            const peerFl = (typeof itemSt.tz === "number") ? getFloorIndexForZ(itemSt.tz, itemSt.tx, itemSt.ty, 70) : flIdx;
+            const peerFl = (typeof itemSt.tz === "number") ? getFloorIndexForZ(itemSt.tz, itemSt.tx, itemSt.ty, 72) : flIdx;
             if (peerFl === flIdx) peerPx = worldToMapPx(itemSt.tx, itemSt.ty);
           }
         }

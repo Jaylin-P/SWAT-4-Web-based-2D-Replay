@@ -11,7 +11,7 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ### Changed
 - Refactored the recorder plugin's reflection cache and hot paths (single-pass per-class property/function indexing, VEH-guarded short-lived memory page cache, single-pass target pre-filtering, and per-class ammo name caching), eliminating round-start cold-cache stalls and reducing routine recording overhead on high-tickrate servers.
-- Upgraded floor-assignment resolution in both the web player and Blueprint QA Inspector: calibrated per-entity UE2 ground height offsets (standing/crouching pawns, doors/POIs, ground evidence, ballistic vertices, etc.) and added spatial floor-grid verification to prevent empty-layer misassignment.
+- Upgraded floor slicing and assignment in both the web player and Blueprint QA Inspector: added a switchback-stairwell mid-landing plateau-avoiding split algorithm, calibrated precise per-entity UE2 ground height offsets, and added spatial floor-grid verification to prevent empty-layer misassignment.
 - Upgraded end-to-end actor tracking in the recorder to a dual `pointer + FName index` identity check, systematically eliminating object ID collisions caused by UE2 32-bit heap address reuse.
 - Refined labels across select interaction progress rings, tactical event feed entries, and legend items.
 
@@ -25,6 +25,10 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 - Fixed dead, incapacitated, or EMT-evacuated units permanently retaining residual Flash/Stinger stun rings.
 - Fixed door wedge placement/removal, toolkit lockpicking, C2 placement/disarm, and door trap trigger/disarm events showing empty actors or misattributing actions to suspects/arrested units when the engine did not refresh `LastInteractor` (while preserving valid attribution when suspects unlock doors from inside or use door tools in PVP).
 - Fixed door-mounted frag traps and similar booby traps drawing blast coverage through closed door leaves when detonating on the opening frame due to forcibly skipping the door collision body.
+- Fixed multi-story switchback-stairwell mid-landings near the 50% story midpoint being split across floors, creating floating floor fragments and brief floor-assignment bounce as units cross the landing.
+- Fixed dropped evidence visibly teleporting to the collecting officer's feet at the moment of collection due to appending a collection-time path jump during physics desync.
+- Fixed FRTE incremental push/pull door opening events missing actor attribution when `SwatDoor.LastInteractor` was not refreshed.
+- Fixed dropped weapons destroyed via fell-out-of-world being misclassified as suspect weapon reclaims, and fixed the `SwatEnemy::PickUpWeaponModel` hook being short-circuited by an early-return filter.
 
 ---
 
