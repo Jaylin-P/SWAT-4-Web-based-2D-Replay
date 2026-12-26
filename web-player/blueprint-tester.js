@@ -544,27 +544,54 @@
   function getFloorIndexForZ(meta, z, x, y, zOff) {
     const floors = meta.floors || [];
     if (!floors.length) return 0;
-    if (meta && meta.floor_mode === "relative" && meta.stack_splits) {
-      return relativeFloorIdx(meta, Number(x), Number(y), Number(z || 0), typeof zOff === "number" ? zOff : 40);
+    if (floors.length === 1) return 0;
+    const off = (typeof zOff === "number") ? zOff : 64;
+    const ez = Number(z || 0) - off;
+    const hasXY = (typeof x === "number" && typeof y === "number" && Number.isFinite(x) && Number.isFinite(y));
+    let baseFl = floors.length - 1;
+    if (meta && meta.floor_mode === "relative" && meta.stack_splits && hasXY) {
+      baseFl = relativeFloorIdx(meta, Number(x), Number(y), Number(z || 0), off);
+    } else {
+      for (let i = 0; i < floors.length - 1; i++) {
+        const splitZ = (typeof floors[i].z_max === "number")
+          ? floors[i].z_max
+          : ((floors[i].z_peak + floors[i + 1].z_peak) * 0.5);
+        if (ez < splitZ) { baseFl = i; break; }
+      }
     }
-    const nz = Number(z || 0);
-    for (let i = 0; i < floors.length - 1; i++) {
-      const nextPeak = floors[i + 1].z_peak;
-      const curPeak = floors[i].z_peak;
-      const slabZ = (typeof nextPeak === "number" && typeof curPeak === "number" && (nextPeak - curPeak) > 80)
-        ? (nextPeak - 18)
-        : floors[i].z_max;
-      if (nz < slabZ) return i;
+    if (meta && meta._floorCellGrid instanceof Map && hasXY) {
+      const ts = Number(meta._floorCellTileSize) || 24;
+      const ttx = Math.floor(x / ts);
+      const tty = Math.floor(y / ts);
+      let baseHasFloor = false;
+      let bestFl = -1;
+      let bestDist = Infinity;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const arr = meta._floorCellGrid.get((ttx + dx + 524288) * 1048576 + (tty + dy + 524288));
+          if (!arr) continue;
+          for (let k = 0; k < arr.length; k += 3) {
+            const fi = arr[k], zlo = arr[k + 1], zhi = arr[k + 2];
+            const dist = ez < zlo ? (zlo - ez) : (ez > zhi ? (ez - zhi) : 0);
+            if (fi === baseFl && dist <= 36) { baseHasFloor = true; break; }
+            const pen = dist + ((dx !== 0 || dy !== 0) ? 2 : 0);
+            if (pen < bestDist) { bestDist = pen; bestFl = fi; }
+          }
+          if (baseHasFloor) break;
+        }
+        if (baseHasFloor) break;
+      }
+      if (!baseHasFloor && bestFl >= 0 && bestDist <= 60) return bestFl;
     }
-    return floors.length - 1;
+    return baseFl;
   }
 
   function doorFloorIdx(meta, d) {
-    return getFloorIndexForZ(meta, d.z, d.x, d.y, 88);
+    return getFloorIndexForZ(meta, d.z, d.x, d.y, 80);
   }
 
   function poiFloorIdx(meta, p) {
-    return getFloorIndexForZ(meta, p.z, p.x, p.y, 72);
+    return getFloorIndexForZ(meta, p.z, p.x, p.y, 80);
   }
 
   function inferSpawnSide(p) {

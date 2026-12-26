@@ -7,6 +7,27 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ---
 
+## [2026-12-27]
+
+### Changed
+- Refactored the recorder plugin's reflection cache and hot paths (single-pass per-class property/function indexing, VEH-guarded short-lived memory page cache, single-pass target pre-filtering, and per-class ammo name caching), eliminating round-start cold-cache stalls and reducing routine recording overhead on high-tickrate servers.
+- Upgraded floor-assignment resolution in both the web player and Blueprint QA Inspector: calibrated per-entity UE2 ground height offsets (standing/crouching pawns, doors/POIs, ground evidence, ballistic vertices, etc.) and added spatial floor-grid verification to prevent empty-layer misassignment.
+- Upgraded end-to-end actor tracking in the recorder to a dual `pointer + FName index` identity check, systematically eliminating object ID collisions caused by UE2 32-bit heap address reuse.
+- Refined labels across select interaction progress rings, tactical event feed entries, and legend items.
+
+### Fixed
+- Fixed multi-story floor misalignment between map floorplans and pawns, doors, evidence, throwable trajectories, explosions, and interaction events.
+- Fixed server main-thread hitches and early-round ping spikes caused by heavy memory validation bursts during round-start cold-cache initialization.
+- Fixed invalid memory access crashes triggered after clearing reflection caches on round initialization.
+- Fixed invalid memory access and false circuit-breaker trips during map unload and level transition windows.
+- Fixed UE2 heap address reuse causing ID mix-ups across evidence tracking (including suspect reclaim-and-redrop), throwables and Pepper-Balls, 40mm HE/RPG classification, weapons and active progress-bar tools, door traps, impact caches, EMT evacuations, and ROE victim attribution.
+- Fixed expired parked AI stun goals being misreported as continuously stunned while preempted by actions such as cuffing (while faithfully preserving engine-restarted stuns after preemption, keeping the original non-lethal stun subtype without emitting duplicate hit events).
+- Fixed dead, incapacitated, or EMT-evacuated units permanently retaining residual Flash/Stinger stun rings.
+- Fixed door wedge placement/removal, toolkit lockpicking, C2 placement/disarm, and door trap trigger/disarm events showing empty actors or misattributing actions to suspects/arrested units when the engine did not refresh `LastInteractor` (while preserving valid attribution when suspects unlock doors from inside or use door tools in PVP).
+- Fixed door-mounted frag traps and similar booby traps drawing blast coverage through closed door leaves when detonating on the opening frame due to forcibly skipping the door collision body.
+
+---
+
 ## [2026-12-26]
 
 ### Added

@@ -330,15 +330,50 @@ static inline int64_t QpcFromSec(int64_t sec) noexcept {
     return sec * g_qpcFreq;
 }
 
+// Short-lived per-scan readable memory region cache (active ONLY inside pure read-only reflection walks;
+// NEVER spans across engine callbacks, and unconditionally cleared on VEH fault recovery!).
+struct ReadableRegionEntry {
+    uintptr_t base = 0;
+    uintptr_t end = 0;
+};
+static constexpr int kReadRegionCacheCap = 64;
+static ReadableRegionEntry g_readRegionCache[kReadRegionCacheCap];
+static int g_readRegionCount = 0;
+static int g_readRegionCursor = 0;
+static int g_readRegionDepth = 0;
+
+static inline void ResetReadableRegionCache() noexcept {
+    g_readRegionDepth = 0;
+    g_readRegionCount = 0;
+    g_readRegionCursor = 0;
+}
+
+struct ScopedReadableRegionCache {
+    ScopedReadableRegionCache() noexcept {
+        if (g_readRegionDepth++ == 0) {
+            g_readRegionCount = 0;
+            g_readRegionCursor = 0;
+        }
+    }
+    ~ScopedReadableRegionCache() noexcept {
+        if (--g_readRegionDepth <= 0) {
+            ResetReadableRegionCache();
+        }
+    }
+};
+
 template <typename Fn>
 static bool GuardedRun(const char* site, Fn&& fn) {
     if (g_breakerState.load(std::memory_order_acquire) != kBreakerClosed) return false;
     g_vehGuardTid = GetCurrentThreadId();
+    const int savedReadRegionDepth = g_readRegionDepth;
     auto thunk = [](void* p) {
         (*static_cast<Fn*>(p))();
     };
     const int ok = InvokeWithVehGuard(thunk, &fn, &g_vehRec);
     if (!ok) {
+        // VEH longjmp bypasses RAII destructors -> unconditionally reset any active page-cache scope!
+        ResetReadableRegionCache();
         const int64_t nowQpc = QpcNow();
         ++g_roundCacheEpoch; // Always invalidate UClass*/UFunction* caches after any fault!
         const int32_t total = g_faultTotalCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -414,6 +449,9 @@ static bool GuardedRun(const char* site, Fn&& fn) {
         SignalHealthWrite();
         return false;
     }
+    if (savedReadRegionDepth == 0 && g_readRegionDepth != 0) {
+        ResetReadableRegionCache();
+    }
     return true;
 }
 
@@ -425,12 +463,37 @@ static inline bool IsValidPtr(const void* p) noexcept {
     return v >= 0x10000u && v < 0xFFFE0000u;
 }
 
+// UE2 32-bit object identity packing: pairs the 32-bit heap pointer with its unique UObject::Name.Index
+// so recycled heap addresses in FMallocWindows NEVER alias onto a prior destroyed actor/object!
+static inline uint64_t PackActorIdentity(const void* ptr, int32_t nameIdx) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr))) << 32) |
+           static_cast<uint32_t>(nameIdx);
+}
+
+static inline bool SameUe2ObjIdentity(const void* curPtr, UClass* curCls, int32_t curNameIdx,
+                                      const void* prevPtr, UClass* prevCls, int32_t prevNameIdx) noexcept {
+    if (!curPtr || curPtr != prevPtr) return false;
+    if (prevCls && curCls && curCls != prevCls) return false;
+    if (prevNameIdx >= 0 && curNameIdx >= 0 && curNameIdx != prevNameIdx) return false;
+    return true;
+}
+
 static bool IsReadableRange(const void* ptr, size_t bytes) noexcept {
     if (!IsValidPtr(ptr) || bytes == 0) return false;
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t end = start + bytes;
     if (end < start) return false;
+    if (g_readRegionDepth > 0) {
+        for (int i = 0; i < g_readRegionCount; ++i) {
+            if (start >= g_readRegionCache[i].base && end <= g_readRegionCache[i].end) {
+                return true;
+            }
+        }
+    }
     uintptr_t cur = start;
+    uintptr_t firstRegionBase = 0;
+    uintptr_t firstRegionEnd = 0;
+    int regionSteps = 0;
     while (cur < end) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) return false;
@@ -440,9 +503,23 @@ static bool IsReadableRange(const void* ptr, size_t bytes) noexcept {
                                prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
                                prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
         if (!readable || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionBase + mbi.RegionSize;
         if (regionEnd <= cur) return false;
+        if (regionSteps == 0) {
+            firstRegionBase = regionBase;
+            firstRegionEnd = regionEnd;
+        }
+        ++regionSteps;
         cur = regionEnd;
+    }
+    if (g_readRegionDepth > 0 && regionSteps == 1 && firstRegionEnd > firstRegionBase) {
+        if (g_readRegionCount < kReadRegionCacheCap) {
+            g_readRegionCache[g_readRegionCount++] = {firstRegionBase, firstRegionEnd};
+        } else {
+            g_readRegionCache[g_readRegionCursor] = {firstRegionBase, firstRegionEnd};
+            g_readRegionCursor = (g_readRegionCursor + 1) % kReadRegionCacheCap;
+        }
     }
     return true;
 }
@@ -860,6 +937,26 @@ static bool ContainsAsciiI(const std::string& hay, const char* needle) noexcept 
     return false;
 }
 
+static bool ContainsAsciiIW(const std::string& hay, const wchar_t* needleW) noexcept {
+    if (!needleW || !needleW[0]) return false;
+    size_t nlen = 0;
+    while (needleW[nlen] != 0) ++nlen;
+    if (hay.size() < nlen) return false;
+    auto loA = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; };
+    auto loW = [](wchar_t c) -> char {
+        const wchar_t lw = (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c;
+        return static_cast<char>(lw & 0xFF);
+    };
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (loA(hay[i + j]) != loW(needleW[j])) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 static bool ClassInheritsNameI(UClass* cls, const wchar_t* targetName) noexcept {
     if (!IsValidPtr(cls) || !targetName) return false;
     UClass* cur = cls;
@@ -872,7 +969,7 @@ static bool ClassInheritsNameI(UClass* cls, const wchar_t* targetName) noexcept 
     return false;
 }
 
-static bool ClassNameContainsI(UClass* cls, const wchar_t* needle) noexcept {
+[[maybe_unused]] static bool ClassNameContainsI(UClass* cls, const wchar_t* needle) noexcept {
     if (!IsValidPtr(cls) || !needle) return false;
     const wchar_t* nm = SafeGetNameW(reinterpret_cast<const UObject*>(cls));
     if (!nm) return false;
@@ -885,6 +982,7 @@ static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& o
                                 uint32_t* outBitMask = nullptr,
                                 int32_t* outArrayDim = nullptr, int32_t* outElemSize = nullptr) {
     if (!IsValidPtr(cls) || !propName) return false;
+    ScopedReadableRegionCache readCacheGuard;
     UClass* propStaticCls = g_fnUPropertyStaticClass ? g_fnUPropertyStaticClass() : nullptr;
     UClass* boolStaticCls = g_fnUBoolPropertyStaticClass ? g_fnUBoolPropertyStaticClass() : nullptr;
 
@@ -924,8 +1022,9 @@ static bool FindPropertyInClass(UClass* cls, const wchar_t* propName, int32_t& o
     return false;
 }
 
-static UFunction* FindUFunctionInClass(UClass* cls, const wchar_t* fnName) {
+[[maybe_unused]] static UFunction* FindUFunctionInClass(UClass* cls, const wchar_t* fnName) {
     if (!IsValidPtr(cls) || !fnName) return nullptr;
+    ScopedReadableRegionCache readCacheGuard;
     UClass* curCls = cls;
     for (int depth = 0; depth < 32 && IsValidPtr(curCls); ++depth) {
         if (!IsReadableRange(curCls, 0x48)) break;
@@ -1304,6 +1403,206 @@ struct ClassOffsets {
 static std::unordered_map<UClass*, ClassOffsets> g_clsCache;
 static uint32_t g_clsCacheEpoch = 0;
 
+// Per-UClass single-pass own-field cache: each UClass's `Children` linked list is walked ONCE per round
+// instead of repeating 40..150 full inheritance walks + VirtualQuery syscalls per class!
+struct OwnPropEntry {
+    uint64_t hash = 0;
+    const wchar_t* nameW = nullptr;
+    int32_t offset = -1;
+    uint32_t bitMask = 0;
+    int32_t arrayDim = 0;
+    int32_t elemSize = 0;
+};
+
+struct OwnFuncEntry {
+    uint64_t hash = 0;
+    const wchar_t* nameW = nullptr;
+    UFunction* fn = nullptr;
+};
+
+struct OwnClassFields {
+    UClass* superCls = nullptr;
+    const wchar_t* nameW = nullptr;
+    uint64_t nameHash = 0;
+    std::vector<OwnPropEntry> ownProps;
+    std::vector<OwnFuncEntry> ownFuncs;
+};
+
+static std::unordered_map<UClass*, OwnClassFields> g_ownFieldCache;
+static std::unordered_map<UClass*, bool> g_isFuncClassCache;
+static std::unordered_map<UClass*, std::string> g_ammoNameCache;
+
+static inline void ClearAllReflectionCaches() {
+    g_clsCache.clear();
+    g_ownFieldCache.clear();
+    g_isFuncClassCache.clear();
+    g_ammoNameCache.clear();
+    g_clsCacheEpoch = g_roundCacheEpoch;
+}
+
+static inline uint64_t Fnv1aLowerW(const wchar_t* s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    for (const wchar_t* p = s; *p != 0; ++p) {
+        wchar_t c = *p;
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+        h ^= static_cast<uint64_t>(static_cast<uint16_t>(c));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool IsFunctionMetaClassCached(UClass* fcls) {
+    if (!IsValidPtr(fcls)) return false;
+    auto it = g_isFuncClassCache.find(fcls);
+    if (it != g_isFuncClassCache.end()) return it->second;
+    bool res = false;
+    UClass* cur = fcls;
+    for (int depth = 0; depth < 32 && IsValidPtr(cur); ++depth) {
+        if (!IsReadableRange(cur, 0x48)) break;
+        const wchar_t* nm = SafeGetNameW(reinterpret_cast<const UObject*>(cur));
+        if (!nm) break;
+        if (_wcsicmp(nm, L"Function") == 0) { res = true; break; }
+        UClass* next = static_cast<UClass*>(ReadPtr(cur, kOff_UField_SuperField));
+        if (next == cur) break;
+        cur = next;
+    }
+    g_isFuncClassCache.emplace(fcls, res);
+    return res;
+}
+
+static const OwnClassFields* GetOrBuildOwnClassFields(UClass* cls) {
+    if (!IsValidPtr(cls)) return nullptr;
+    auto it = g_ownFieldCache.find(cls);
+    if (it != g_ownFieldCache.end()) return &it->second;
+    if (!IsReadableRange(cls, 0x48)) return nullptr;
+
+    OwnClassFields ocf{};
+    ocf.superCls = static_cast<UClass*>(ReadPtr(cls, kOff_UField_SuperField));
+    ocf.nameW = SafeGetNameW(reinterpret_cast<const UObject*>(cls));
+    ocf.nameHash = Fnv1aLowerW(ocf.nameW);
+
+    UClass* propStaticCls = g_fnUPropertyStaticClass ? g_fnUPropertyStaticClass() : nullptr;
+    UClass* boolStaticCls = g_fnUBoolPropertyStaticClass ? g_fnUBoolPropertyStaticClass() : nullptr;
+
+    void* field = ReadPtr(cls, kOff_UStruct_Children);
+    for (int guard = 0; guard < 1024 && IsValidPtr(field); ++guard) {
+        if (!IsReadableRange(field, 0x48)) break;
+        const wchar_t* nm = SafeGetNameW(reinterpret_cast<const UObject*>(field));
+        if (nm && nm[0] != 0) {
+            bool isProp = true;
+            if (g_fnIsA && IsValidPtr(propStaticCls)) {
+                isProp = (g_fnIsA(reinterpret_cast<const UObject*>(field), propStaticCls) != 0);
+            }
+            if (isProp && IsReadableRange(field, 0x58)) {
+                const int32_t off = ReadInt32(field, kOff_UProperty_Offset);
+                if (off >= 0 && off < 0x10000) {
+                    OwnPropEntry pe{};
+                    pe.hash = Fnv1aLowerW(nm);
+                    pe.nameW = nm;
+                    pe.offset = off;
+                    pe.arrayDim = ReadInt32(field, kOff_UProperty_ArrayDim);
+                    pe.elemSize = ReadInt32(field, kOff_UProperty_ElementSize);
+                    if (g_fnIsA && IsValidPtr(boolStaticCls) &&
+                        g_fnIsA(reinterpret_cast<const UObject*>(field), boolStaticCls) != 0) {
+                        pe.bitMask = static_cast<uint32_t>(ReadInt32(field, kOff_UBoolProperty_BitMask));
+                    }
+                    ocf.ownProps.push_back(pe);
+                }
+            }
+            if ((!isProp || !g_fnIsA || !IsValidPtr(propStaticCls)) && g_fnGetClass) {
+                UClass* fcls = g_fnGetClass(reinterpret_cast<const UObject*>(field));
+                if (IsValidPtr(fcls) && IsFunctionMetaClassCached(fcls)) {
+                    OwnFuncEntry fe{};
+                    fe.hash = Fnv1aLowerW(nm);
+                    fe.nameW = nm;
+                    fe.fn = static_cast<UFunction*>(field);
+                    ocf.ownFuncs.push_back(fe);
+                }
+            }
+        }
+        field = ReadPtr(field, kOff_UField_Next);
+    }
+
+    if (ocf.ownProps.size() > 1) {
+        std::stable_sort(ocf.ownProps.begin(), ocf.ownProps.end(),
+                         [](const OwnPropEntry& a, const OwnPropEntry& b) { return a.hash < b.hash; });
+    }
+    if (ocf.ownFuncs.size() > 1) {
+        std::stable_sort(ocf.ownFuncs.begin(), ocf.ownFuncs.end(),
+                         [](const OwnFuncEntry& a, const OwnFuncEntry& b) { return a.hash < b.hash; });
+    }
+    auto res = g_ownFieldCache.emplace(cls, std::move(ocf));
+    return &res.first->second;
+}
+
+static int BuildClassChain(UClass* cls, const OwnClassFields* outChain[32]) {
+    int n = 0;
+    UClass* cur = cls;
+    while (n < 32 && IsValidPtr(cur)) {
+        const OwnClassFields* ocf = GetOrBuildOwnClassFields(cur);
+        if (!ocf) break;
+        outChain[n++] = ocf;
+        UClass* next = ocf->superCls;
+        if (next == cur) break;
+        cur = next;
+    }
+    return n;
+}
+
+static bool ChainInherits(const OwnClassFields* const* chain, int chainLen, const wchar_t* targetName) noexcept {
+    if (!targetName || chainLen <= 0) return false;
+    const uint64_t h = Fnv1aLowerW(targetName);
+    for (int i = 0; i < chainLen; ++i) {
+        if (chain[i]->nameHash == h && chain[i]->nameW && _wcsicmp(chain[i]->nameW, targetName) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool FindPropInChain(const OwnClassFields* const* chain, int chainLen,
+                            const wchar_t* propName, int32_t& outOffset,
+                            uint32_t* outBitMask = nullptr,
+                            int32_t* outArrayDim = nullptr, int32_t* outElemSize = nullptr) noexcept {
+    if (!propName || chainLen <= 0) return false;
+    const uint64_t h = Fnv1aLowerW(propName);
+    for (int i = 0; i < chainLen; ++i) {
+        const auto& vec = chain[i]->ownProps;
+        if (vec.empty()) continue;
+        auto it = std::lower_bound(vec.begin(), vec.end(), h,
+                                   [](const OwnPropEntry& e, uint64_t target) { return e.hash < target; });
+        for (; it != vec.end() && it->hash == h; ++it) {
+            if (it->nameW && _wcsicmp(it->nameW, propName) == 0) {
+                outOffset = it->offset;
+                if (outArrayDim) *outArrayDim = it->arrayDim;
+                if (outElemSize) *outElemSize = it->elemSize;
+                if (outBitMask) *outBitMask = it->bitMask;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static UFunction* FindFuncInChain(const OwnClassFields* const* chain, int chainLen,
+                                  const wchar_t* fnName) noexcept {
+    if (!fnName || chainLen <= 0) return nullptr;
+    const uint64_t h = Fnv1aLowerW(fnName);
+    for (int i = 0; i < chainLen; ++i) {
+        const auto& vec = chain[i]->ownFuncs;
+        if (vec.empty()) continue;
+        auto it = std::lower_bound(vec.begin(), vec.end(), h,
+                                   [](const OwnFuncEntry& e, uint64_t target) { return e.hash < target; });
+        for (; it != vec.end() && it->hash == h; ++it) {
+            if (it->nameW && _wcsicmp(it->nameW, fnName) == 0) {
+                return it->fn;
+            }
+        }
+    }
+    return nullptr;
+}
+
 static std::string ClassifyGadgetClass(const std::string& cn) {
     // In SEF-FRTE, SuicideVest & ExplosiveArmor fire HK69GL_RPGGrenadeAmmo -> RPGGrenadeProjectile (MuzzleVelocity=0, FuseTime=0.12)
     // while real RPGLauncher fires RPGL_Ammo -> RPGProjectile (MuzzleVelocity=50000), and RPGGrenade is a thrown Frag Grenade!
@@ -1346,604 +1645,622 @@ static std::string ClassifyBoobyTrapKind(const std::string& cn) {
 
 static const ClassOffsets& GetClassOffsets(UClass* cls) {
     if (g_clsCacheEpoch != g_roundCacheEpoch) {
-        g_clsCache.clear();
-        g_clsCacheEpoch = g_roundCacheEpoch;
+        ClearAllReflectionCaches();
     }
     auto it = g_clsCache.find(cls);
     if (it != g_clsCache.end()) return it->second;
 
     static const ClassOffsets kEmptyCo{};
+    ScopedReadableRegionCache readCacheGuard;
     if (!IsValidPtr(cls) || !IsReadableRange(cls, 0x48)) return kEmptyCo;
+
+    const OwnClassFields* chain[32] = {};
+    const int chainLen = BuildClassChain(cls, chain);
+    if (chainLen <= 0) return kEmptyCo;
 
     ClassOffsets co{};
     co.probed = true;
-    co.className = GetClassNameUtf8(cls);
+    co.className = (chain[0]->nameW) ? WideToUtf8(std::wstring(chain[0]->nameW)) : std::string{};
     co.gadgetKind = ClassifyGadgetClass(co.className);
-    co.isTaserClass = ClassInheritsNameI(cls, L"Taser");
+
+    auto inherits = [&](const wchar_t* targetName) noexcept -> bool {
+        return ChainInherits(chain, chainLen, targetName);
+    };
+    auto nameContains = [&](const wchar_t* needleW) noexcept -> bool {
+        return ContainsAsciiIW(co.className, needleW);
+    };
+    auto findProp = [&](const wchar_t* propName, int32_t& outOffset, uint32_t* outBitMask = nullptr,
+                        int32_t* outArrayDim = nullptr, int32_t* outElemSize = nullptr) noexcept -> bool {
+        return FindPropInChain(chain, chainLen, propName, outOffset, outBitMask, outArrayDim, outElemSize);
+    };
+    auto findFunc = [&](const wchar_t* fnName) noexcept -> UFunction* {
+        return FindFuncInChain(chain, chainLen, fnName);
+    };
+    co.isTaserClass = inherits(L"Taser");
     if (co.isTaserClass) {
         co.gadgetKind = "taser";
         int32_t pOff = -1, pDim = 0, pSz = 0;
-        if (FindPropertyInClass(cls, L"probes", pOff, nullptr, &pDim, &pSz) &&
+        if (findProp(L"probes", pOff, nullptr, &pDim, &pSz) &&
             pOff >= 0 && pDim >= 1 && pDim <= 8 && pSz >= 16 && pSz <= 256) {
             co.offTaserProbes = pOff;
             co.taserProbeArrayDim = pDim;
             co.taserProbeElemSize = pSz;
         }
     }
-    co.isShieldEquip = ClassInheritsNameI(cls, L"ShieldEquip") || ClassNameContainsI(cls, L"ShieldEquip");
-    co.isHandsActor = ClassInheritsNameI(cls, L"Hands");
+    co.isShieldEquip = inherits(L"ShieldEquip") || nameContains(L"ShieldEquip");
+    co.isHandsActor = inherits(L"Hands");
 
-    co.isDoorHelper = ClassNameContainsI(cls, L"DoorBuffer") || ClassNameContainsI(cls, L"AntiPortal");
-    co.isDoor = !co.isDoorHelper && (ClassInheritsNameI(cls, L"SwatDoor") || ClassInheritsNameI(cls, L"Door"));
-    co.isDoubleDoor = co.isDoor && (ClassInheritsNameI(cls, L"DoubleDoor") || ClassNameContainsI(cls, L"Double"));
-    co.isSwatPlayer = ClassInheritsNameI(cls, L"SwatPlayer") || ClassInheritsNameI(cls, L"NetPlayer");
+    co.isDoorHelper = nameContains(L"DoorBuffer") || nameContains(L"AntiPortal");
+    co.isDoor = !co.isDoorHelper && (inherits(L"SwatDoor") || inherits(L"Door"));
+    co.isDoubleDoor = co.isDoor && (inherits(L"DoubleDoor") || nameContains(L"Double"));
+    co.isSwatPlayer = inherits(L"SwatPlayer") || inherits(L"NetPlayer");
     co.isCoopPlayer = co.isSwatPlayer &&
-                      ClassInheritsNameI(cls, L"NetPlayerCoop") &&
-                      !ClassInheritsNameI(cls, L"NetPlayerCoopSuspects");
-    co.isSwatTeamPlayer = co.isSwatPlayer && ClassInheritsNameI(cls, L"NetPlayerTeamA");
+                      inherits(L"NetPlayerCoop") &&
+                      !inherits(L"NetPlayerCoopSuspects");
+    co.isSwatTeamPlayer = co.isSwatPlayer && inherits(L"NetPlayerTeamA");
     co.isSuspectPlayer = co.isSwatPlayer &&
-                         (ClassInheritsNameI(cls, L"NetPlayerTeamB") ||
-                          ClassInheritsNameI(cls, L"NetPlayerCoopSuspects"));
-    co.isSwatEnemy = ClassInheritsNameI(cls, L"SwatEnemy");
-    co.isSwatPolice = co.isSwatEnemy && ClassInheritsNameI(cls, L"SwatPolice");
-    co.isSwatLabGuard = co.isSwatEnemy && ClassInheritsNameI(cls, L"SwatLabGuard");
-    co.isSwatLabMember = co.isSwatEnemy && ClassInheritsNameI(cls, L"SwatLabMember");
+                         (inherits(L"NetPlayerTeamB") ||
+                          inherits(L"NetPlayerCoopSuspects"));
+    co.isSwatEnemy = inherits(L"SwatEnemy");
+    co.isSwatPolice = co.isSwatEnemy && inherits(L"SwatPolice");
+    co.isSwatLabGuard = co.isSwatEnemy && inherits(L"SwatLabGuard");
+    co.isSwatLabMember = co.isSwatEnemy && inherits(L"SwatLabMember");
     co.isFriendlyEnemyNpc = co.isSwatPolice || co.isSwatLabGuard || co.isSwatLabMember;
-    co.isSwatHostage = ClassInheritsNameI(cls, L"SwatHostage");
-    co.isSwatOfficer = ClassInheritsNameI(cls, L"SwatOfficer");
-    co.isEmtRecord = ClassInheritsNameI(cls, L"FRTEEMTRecord");
-    co.isSwatWeaponFR = ClassInheritsNameI(cls, L"SwatWeaponFR");
-    co.isOfficerBlue1 = co.isSwatOfficer && (ClassInheritsNameI(cls, L"OfficerBlueOne") || ClassNameContainsI(cls, L"BlueOne"));
-    co.isOfficerBlue2 = co.isSwatOfficer && (ClassInheritsNameI(cls, L"OfficerBlueTwo") || ClassNameContainsI(cls, L"BlueTwo"));
-    co.isOfficerRed1 = co.isSwatOfficer && (ClassInheritsNameI(cls, L"OfficerRedOne") || ClassNameContainsI(cls, L"RedOne"));
-    co.isOfficerRed2 = co.isSwatOfficer && (ClassInheritsNameI(cls, L"OfficerRedTwo") || ClassNameContainsI(cls, L"RedTwo"));
-    co.isSniperPawn = ClassInheritsNameI(cls, L"SniperPawn");
-    co.isSniperRifle = ClassInheritsNameI(cls, L"SierraTeamWeapon") || ClassInheritsNameI(cls, L"SniperRifle");
-    co.isMeleeTaserEquip = ClassInheritsNameI(cls, L"Stingray") || ClassInheritsNameI(cls, L"X12SG") ||
-                           ClassNameContainsI(cls, L"Stingray") || ClassNameContainsI(cls, L"X12SG");
+    co.isSwatHostage = inherits(L"SwatHostage");
+    co.isSwatOfficer = inherits(L"SwatOfficer");
+    co.isEmtRecord = inherits(L"FRTEEMTRecord");
+    co.isSwatWeaponFR = inherits(L"SwatWeaponFR");
+    co.isOfficerBlue1 = co.isSwatOfficer && (inherits(L"OfficerBlueOne") || nameContains(L"BlueOne"));
+    co.isOfficerBlue2 = co.isSwatOfficer && (inherits(L"OfficerBlueTwo") || nameContains(L"BlueTwo"));
+    co.isOfficerRed1 = co.isSwatOfficer && (inherits(L"OfficerRedOne") || nameContains(L"RedOne"));
+    co.isOfficerRed2 = co.isSwatOfficer && (inherits(L"OfficerRedTwo") || nameContains(L"RedTwo"));
+    co.isSniperPawn = inherits(L"SniperPawn");
+    co.isSniperRifle = inherits(L"SierraTeamWeapon") || inherits(L"SniperRifle");
+    co.isMeleeTaserEquip = inherits(L"Stingray") || inherits(L"X12SG") ||
+                           nameContains(L"Stingray") || nameContains(L"X12SG");
     // Engine.u: SwatProjectile extends Actor (NOT Projectile!); TripleBatonProjectile & CSBallBase extend SwatProjectile directly!
-    co.isProjectile = ClassInheritsNameI(cls, L"SwatProjectile") ||
-                      ClassInheritsNameI(cls, L"SwatGrenadeProjectile") ||
-                      ClassInheritsNameI(cls, L"Projectile") ||
-                      ClassInheritsNameI(cls, L"LightstickProjectile");
-    co.isBomb = ClassInheritsNameI(cls, L"BombBase") || ClassNameContainsI(cls, L"BombBase");
-    co.isBoobyTrap = ClassInheritsNameI(cls, L"BoobyTrap");
-    co.isBoobyTrapDoor = co.isBoobyTrap && ClassInheritsNameI(cls, L"BoobyTrap_Door");
-    co.isBoobyTrapWorld = co.isBoobyTrap && ClassInheritsNameI(cls, L"BoobyTrap_World");
-    co.isTriggerVolume = ClassInheritsNameI(cls, L"TriggerVolume");
-    co.isReactionDmgRad = ClassInheritsNameI(cls, L"Reaction_DamageRadius");
-    co.isActionKillAll = ClassInheritsNameI(cls, L"ActionKillAll");
-    co.isScript = ClassInheritsNameI(cls, L"Script");
-    co.isActionMoveDoor = ClassInheritsNameI(cls, L"ActionMoveDoor");
-    co.isActionSetProp = ClassInheritsNameI(cls, L"ActionSetProperty");
-    co.isVipGoal = (ClassInheritsNameI(cls, L"VIPGoalBase") || ClassNameContainsI(cls, L"VIPGoal")) &&
-                   !ClassNameContainsI(cls, L"Roster") && !ClassNameContainsI(cls, L"Flare") && !ClassNameContainsI(cls, L"Smoke");
-    co.isItemGoal = (ClassInheritsNameI(cls, L"ItemGoalBase") || ClassNameContainsI(cls, L"SmashAndGrabGoal")) &&
-                    !ClassNameContainsI(cls, L"Roster");
-    co.isBriefcase = (ClassInheritsNameI(cls, L"SmashAndGrabItemBase") || ClassNameContainsI(cls, L"SmashAndGrabItem")) &&
-                     !ClassNameContainsI(cls, L"Roster");
-    co.isThrownWeapon = ClassInheritsNameI(cls, L"ThrownWeapon");
-    co.isDeployedWedge = ClassInheritsNameI(cls, L"DeployedWedgeBase");
-    co.isDeployedC2 = ClassInheritsNameI(cls, L"DeployedC2ChargeBase");
-    co.isReactiveWorldObj = ClassInheritsNameI(cls, L"ReactiveWorldObject");
-    co.isWorldEvidence = ClassInheritsNameI(cls, L"StaticEvidence") ||
-                         ClassInheritsNameI(cls, L"AnimatedEvidence") ||
-                         ClassInheritsNameI(cls, L"KarmaEvidence") ||
-                         ClassInheritsNameI(cls, L"ReactiveEvidence");
-    co.isWieldEvidence = ClassInheritsNameI(cls, L"WieldableEvidenceEquipment");
-    co.isEquipModel = ClassInheritsNameI(cls, L"HandheldEquipmentModel");
-    co.isEventReportTOC = ClassInheritsNameI(cls, L"GameEvent_ReportableReportedToTOC");
-    co.isEventEvSecured = ClassInheritsNameI(cls, L"GameEvent_EvidenceSecured");
-    co.isEventPawnDamaged = ClassInheritsNameI(cls, L"GameEvent_PawnDamaged");
-    co.isEventPawnIncap = ClassInheritsNameI(cls, L"GameEvent_PawnIncapacitated");
-    co.isEventPawnDied = ClassInheritsNameI(cls, L"GameEvent_PawnDied");
-    co.isEventPawnTased = ClassInheritsNameI(cls, L"GameEvent_PawnTased");
-    co.isEventPawnArrested = ClassInheritsNameI(cls, L"GameEvent_PawnArrested");
-    co.isProcedure = ClassInheritsNameI(cls, L"Procedure");
-    co.isSpeechAction = ClassInheritsNameI(cls, L"OfficerSpeechManagerAction") || ClassInheritsNameI(cls, L"CharacterSpeechManagerAction");
-    co.isController = ClassInheritsNameI(cls, L"Controller");
-    co.isPlayerController = ClassInheritsNameI(cls, L"PlayerController");
-    co.isPRI = ClassInheritsNameI(cls, L"PlayerReplicationInfo");
+    co.isProjectile = inherits(L"SwatProjectile") ||
+                      inherits(L"SwatGrenadeProjectile") ||
+                      inherits(L"Projectile") ||
+                      inherits(L"LightstickProjectile");
+    co.isBomb = inherits(L"BombBase") || nameContains(L"BombBase");
+    co.isBoobyTrap = inherits(L"BoobyTrap");
+    co.isBoobyTrapDoor = co.isBoobyTrap && inherits(L"BoobyTrap_Door");
+    co.isBoobyTrapWorld = co.isBoobyTrap && inherits(L"BoobyTrap_World");
+    co.isTriggerVolume = inherits(L"TriggerVolume");
+    co.isReactionDmgRad = inherits(L"Reaction_DamageRadius");
+    co.isActionKillAll = inherits(L"ActionKillAll");
+    co.isScript = inherits(L"Script");
+    co.isActionMoveDoor = inherits(L"ActionMoveDoor");
+    co.isActionSetProp = inherits(L"ActionSetProperty");
+    co.isVipGoal = (inherits(L"VIPGoalBase") || nameContains(L"VIPGoal")) &&
+                   !nameContains(L"Roster") && !nameContains(L"Flare") && !nameContains(L"Smoke");
+    co.isItemGoal = (inherits(L"ItemGoalBase") || nameContains(L"SmashAndGrabGoal")) &&
+                    !nameContains(L"Roster");
+    co.isBriefcase = (inherits(L"SmashAndGrabItemBase") || nameContains(L"SmashAndGrabItem")) &&
+                     !nameContains(L"Roster");
+    co.isThrownWeapon = inherits(L"ThrownWeapon");
+    co.isDeployedWedge = inherits(L"DeployedWedgeBase");
+    co.isDeployedC2 = inherits(L"DeployedC2ChargeBase");
+    co.isReactiveWorldObj = inherits(L"ReactiveWorldObject");
+    co.isWorldEvidence = inherits(L"StaticEvidence") ||
+                         inherits(L"AnimatedEvidence") ||
+                         inherits(L"KarmaEvidence") ||
+                         inherits(L"ReactiveEvidence");
+    co.isWieldEvidence = inherits(L"WieldableEvidenceEquipment");
+    co.isEquipModel = inherits(L"HandheldEquipmentModel");
+    co.isEventReportTOC = inherits(L"GameEvent_ReportableReportedToTOC");
+    co.isEventEvSecured = inherits(L"GameEvent_EvidenceSecured");
+    co.isEventPawnDamaged = inherits(L"GameEvent_PawnDamaged");
+    co.isEventPawnIncap = inherits(L"GameEvent_PawnIncapacitated");
+    co.isEventPawnDied = inherits(L"GameEvent_PawnDied");
+    co.isEventPawnTased = inherits(L"GameEvent_PawnTased");
+    co.isEventPawnArrested = inherits(L"GameEvent_PawnArrested");
+    co.isProcedure = inherits(L"Procedure");
+    co.isSpeechAction = inherits(L"OfficerSpeechManagerAction") || inherits(L"CharacterSpeechManagerAction");
+    co.isController = inherits(L"Controller");
+    co.isPlayerController = inherits(L"PlayerController");
+    co.isPRI = inherits(L"PlayerReplicationInfo");
     co.isBeanbagWeapon =
         !co.isProjectile && !co.isThrownWeapon &&
         co.gadgetKind != "taser" && co.gadgetKind != "pepper_ball" && co.gadgetKind != "pepper_spray" &&
         co.gadgetKind != "baton" && co.gadgetKind != "gl" &&
-        (ClassInheritsNameI(cls, L"BeanbagShotgunBase") || ClassInheritsNameI(cls, L"LessLethalBase") ||
-         ClassInheritsNameI(cls, L"LLScopeBase") || ClassInheritsNameI(cls, L"LLShotgunScopsBase") ||
-         ClassNameContainsI(cls, L"LessLethal") || ClassNameContainsI(cls, L"Beanbag") ||
-         ClassNameContainsI(cls, L"NonLethal") || ClassNameContainsI(cls, L"Training"));
+        (inherits(L"BeanbagShotgunBase") || inherits(L"LessLethalBase") ||
+         inherits(L"LLScopeBase") || inherits(L"LLShotgunScopsBase") ||
+         nameContains(L"LessLethal") || nameContains(L"Beanbag") ||
+         nameContains(L"NonLethal") || nameContains(L"Training"));
     co.isLessLethal =
         co.isBeanbagWeapon ||
         (co.gadgetKind == "taser" || co.gadgetKind == "pepper_ball" || co.gadgetKind == "pepper_spray" ||
          co.gadgetKind == "baton" || co.gadgetKind == "flash" || co.gadgetKind == "ninebang" ||
          co.gadgetKind == "gas" || co.gadgetKind == "smoke" || co.gadgetKind == "sting" ||
          co.gadgetKind == "lightstick") ||
-        ClassInheritsNameI(cls, L"CSBallLauncher") || ClassInheritsNameI(cls, L"Taser") ||
-        ClassInheritsNameI(cls, L"HK69GrenadeLauncher") || ClassInheritsNameI(cls, L"GrenadeLauncherBase") ||
-        ClassNameContainsI(cls, L"Stun") || ClassNameContainsI(cls, L"Baton") || ClassNameContainsI(cls, L"Rubber");
-    co.isAmmo = ClassInheritsNameI(cls, L"Ammunition");
-    co.isDoorModel = ClassInheritsNameI(cls, L"DoorModel") || ClassInheritsNameI(cls, L"DoorAttachment");
+        inherits(L"CSBallLauncher") || inherits(L"Taser") ||
+        inherits(L"HK69GrenadeLauncher") || inherits(L"GrenadeLauncherBase") ||
+        nameContains(L"Stun") || nameContains(L"Baton") || nameContains(L"Rubber");
+    co.isAmmo = inherits(L"Ammunition");
+    co.isDoorModel = inherits(L"DoorModel") || inherits(L"DoorAttachment");
     const bool endsWithSG =
         (co.className.size() >= 2 &&
          (co.className[co.className.size() - 2] == 'S' || co.className[co.className.size() - 2] == 's') &&
          (co.className[co.className.size() - 1] == 'G' || co.className[co.className.size() - 1] == 'g'));
     co.isShotgun =
-        !ClassInheritsNameI(cls, L"Taser") && co.gadgetKind != "taser" &&
-        (ClassInheritsNameI(cls, L"Shotgun") || ClassInheritsNameI(cls, L"BeanbagShotgunBase") ||
-         ClassInheritsNameI(cls, L"LLShotgunScopsBase") || ClassNameContainsI(cls, L"Shotgun") ||
-         ClassNameContainsI(cls, L"Beanbag") || ClassNameContainsI(cls, L"Breaching") ||
-         (endsWithSG && ClassInheritsNameI(cls, L"RoundBasedWeapon")));
-    co.isQualifiedUse = ClassInheritsNameI(cls, L"QualifiedUseEquipment");
-    co.isToolkit = co.isQualifiedUse && (ClassInheritsNameI(cls, L"Toolkit") || ClassNameContainsI(cls, L"Toolkit"));
-    co.isC2Equip = co.isQualifiedUse && (ClassInheritsNameI(cls, L"C2Charge") || ClassNameContainsI(cls, L"C2Charge"));
-    co.isWedgeEquip = co.isQualifiedUse && (ClassInheritsNameI(cls, L"Wedge") || ClassNameContainsI(cls, L"Wedge"));
-    co.isCuffsEquip = co.isQualifiedUse && (ClassInheritsNameI(cls, L"Cuffs") || ClassNameContainsI(cls, L"Cuff"));
+        !inherits(L"Taser") && co.gadgetKind != "taser" &&
+        (inherits(L"Shotgun") || inherits(L"BeanbagShotgunBase") ||
+         inherits(L"LLShotgunScopsBase") || nameContains(L"Shotgun") ||
+         nameContains(L"Beanbag") || nameContains(L"Breaching") ||
+         (endsWithSG && inherits(L"RoundBasedWeapon")));
+    co.isQualifiedUse = inherits(L"QualifiedUseEquipment");
+    co.isToolkit = co.isQualifiedUse && (inherits(L"Toolkit") || nameContains(L"Toolkit"));
+    co.isC2Equip = co.isQualifiedUse && (inherits(L"C2Charge") || nameContains(L"C2Charge"));
+    co.isWedgeEquip = co.isQualifiedUse && (inherits(L"Wedge") || nameContains(L"Wedge"));
+    co.isCuffsEquip = co.isQualifiedUse && (inherits(L"Cuffs") || nameContains(L"Cuff"));
     co.isHealEquip = co.isQualifiedUse && (
-        ClassInheritsNameI(cls, L"FieldDress") || ClassNameContainsI(cls, L"FieldDress") ||
-        ClassNameContainsI(cls, L"Bandage") || ClassNameContainsI(cls, L"Medkit") ||
-        ClassNameContainsI(cls, L"MedPack") || ClassNameContainsI(cls, L"Medic") ||
-        ClassNameContainsI(cls, L"FirstAid") || ClassNameContainsI(cls, L"Tourniquet") ||
-        ClassNameContainsI(cls, L"Heal"));
+        inherits(L"FieldDress") || nameContains(L"FieldDress") ||
+        nameContains(L"Bandage") || nameContains(L"Medkit") ||
+        nameContains(L"MedPack") || nameContains(L"Medic") ||
+        nameContains(L"FirstAid") || nameContains(L"Tourniquet") ||
+        nameContains(L"Heal"));
 
-    FindPropertyInClass(cls, L"Location", co.offLoc);
-    FindPropertyInClass(cls, L"Rotation", co.offRot);
-    FindPropertyInClass(cls, L"Velocity", co.offVel);
-    FindPropertyInClass(cls, L"Owner", co.offOwner);
-    FindPropertyInClass(cls, L"Instigator", co.offInstigator);
-    FindPropertyInClass(cls, L"Level", co.offLevel);
-    FindPropertyInClass(cls, L"XLevel", co.offXLevel);
-    FindPropertyInClass(cls, L"Base", co.offBase);
-    FindPropertyInClass(cls, L"AttachmentBone", co.offAttachmentBone);
-    FindPropertyInClass(cls, L"Label", co.offLabel);
-    FindPropertyInClass(cls, L"TriggeredBy", co.offTriggeredBy);
-    FindPropertyInClass(cls, L"StaticMesh", co.offStaticMesh);
-    FindPropertyInClass(cls, L"LifeSpan", co.offLifeSpan);
-    FindPropertyInClass(cls, L"Region", co.offRegion);
-    FindPropertyInClass(cls, L"OctreeBoxCenter", co.offOctreeCenter);
-    FindPropertyInClass(cls, L"OctreeBoxRadii", co.offOctreeRadii);
-    FindPropertyInClass(cls, L"CollisionRadius", co.offColRadius);
-    FindPropertyInClass(cls, L"CollisionHeight", co.offColHeight);
-    FindPropertyInClass(cls, L"bDeleteMe", co.offDeleteMe, &co.maskDeleteMe);
-    FindPropertyInClass(cls, L"bHidden", co.offHidden, &co.maskHidden);
-    FindPropertyInClass(cls, L"bCollideActors", co.offCollideActors, &co.maskCollideActors);
+    findProp(L"Location", co.offLoc);
+    findProp(L"Rotation", co.offRot);
+    findProp(L"Velocity", co.offVel);
+    findProp(L"Owner", co.offOwner);
+    findProp(L"Instigator", co.offInstigator);
+    findProp(L"Level", co.offLevel);
+    findProp(L"XLevel", co.offXLevel);
+    findProp(L"Base", co.offBase);
+    findProp(L"AttachmentBone", co.offAttachmentBone);
+    findProp(L"Label", co.offLabel);
+    findProp(L"TriggeredBy", co.offTriggeredBy);
+    findProp(L"StaticMesh", co.offStaticMesh);
+    findProp(L"LifeSpan", co.offLifeSpan);
+    findProp(L"Region", co.offRegion);
+    findProp(L"OctreeBoxCenter", co.offOctreeCenter);
+    findProp(L"OctreeBoxRadii", co.offOctreeRadii);
+    findProp(L"CollisionRadius", co.offColRadius);
+    findProp(L"CollisionHeight", co.offColHeight);
+    findProp(L"bDeleteMe", co.offDeleteMe, &co.maskDeleteMe);
+    findProp(L"bHidden", co.offHidden, &co.maskHidden);
+    findProp(L"bCollideActors", co.offCollideActors, &co.maskCollideActors);
 
-    if (ClassInheritsNameI(cls, L"LevelInfo")) {
-        FindPropertyInClass(cls, L"Title", co.offTitle);
-        FindPropertyInClass(cls, L"NetMode", co.offNetMode);
-        FindPropertyInClass(cls, L"TimeSeconds", co.offTimeSeconds);
-        FindPropertyInClass(cls, L"GRI", co.offGRI);
-        FindPropertyInClass(cls, L"Game", co.offGame);
-        FindPropertyInClass(cls, L"Pauser", co.offPauser);
-        FindPropertyInClass(cls, L"Repo", co.offLevelRepo);
-        FindPropertyInClass(cls, L"CurrentServerSettings", co.offCurrentServerSettings);
-        FindPropertyInClass(cls, L"bLevelChange", co.offLevelChange, &co.maskLevelChange);
-        FindPropertyInClass(cls, L"bPlayersOnly", co.offPlayersOnly, &co.maskPlayersOnly);
-        FindPropertyInClass(cls, L"IsCOOPServer", co.offIsCoopServer, &co.maskIsCoopServer);
-        FindPropertyInClass(cls, L"IsPlayingCOOP", co.offIsPlayingCoop, &co.maskIsPlayingCoop);
+    if (inherits(L"LevelInfo")) {
+        findProp(L"Title", co.offTitle);
+        findProp(L"NetMode", co.offNetMode);
+        findProp(L"TimeSeconds", co.offTimeSeconds);
+        findProp(L"GRI", co.offGRI);
+        findProp(L"Game", co.offGame);
+        findProp(L"Pauser", co.offPauser);
+        findProp(L"Repo", co.offLevelRepo);
+        findProp(L"CurrentServerSettings", co.offCurrentServerSettings);
+        findProp(L"bLevelChange", co.offLevelChange, &co.maskLevelChange);
+        findProp(L"bPlayersOnly", co.offPlayersOnly, &co.maskPlayersOnly);
+        findProp(L"IsCOOPServer", co.offIsCoopServer, &co.maskIsCoopServer);
+        findProp(L"IsPlayingCOOP", co.offIsPlayingCoop, &co.maskIsPlayingCoop);
     }
-    if (ClassInheritsNameI(cls, L"ServerSettings")) {
-        FindPropertyInClass(cls, L"ServerName", co.offServerName);
+    if (inherits(L"ServerSettings")) {
+        findProp(L"ServerName", co.offServerName);
     }
     if (co.isEmtRecord) {
-        FindPropertyInClass(cls, L"TargetPawn", co.offEmtTargetPawn);
-        FindPropertyInClass(cls, L"CleanupMode", co.offEmtCleanupMode);
-        FindPropertyInClass(cls, L"EventName", co.offEmtEventName);
-        FindPropertyInClass(cls, L"bEvacuated", co.offEmtEvacuated, &co.maskEmtEvacuated);
+        findProp(L"TargetPawn", co.offEmtTargetPawn);
+        findProp(L"CleanupMode", co.offEmtCleanupMode);
+        findProp(L"EventName", co.offEmtEventName);
+        findProp(L"bEvacuated", co.offEmtEvacuated, &co.maskEmtEvacuated);
     }
-    if (ClassInheritsNameI(cls, L"GameReplicationInfo")) {
-        FindPropertyInClass(cls, L"ServerName", co.offServerName);
-        FindPropertyInClass(cls, L"RoundTime", co.offRoundTime);
-        FindPropertyInClass(cls, L"bWaitingForPlayers", co.offWaiting, &co.maskWaiting);
-        FindPropertyInClass(cls, L"ObjectiveNames", co.offObjNames);
-        FindPropertyInClass(cls, L"ObjectiveStatus", co.offObjStatus);
-        FindPropertyInClass(cls, L"ObjectiveHidden", co.offObjHidden);
-        FindPropertyInClass(cls, L"TimedObjectiveIndex", co.offTimedObjIdx);
-        FindPropertyInClass(cls, L"SpecialTime", co.offSpecialTime);
-        FindPropertyInClass(cls, L"DiffusedBombs", co.offDiffusedBombs);
-        FindPropertyInClass(cls, L"TotalNumberOfBombs", co.offTotalBombs);
+    if (inherits(L"GameReplicationInfo")) {
+        findProp(L"ServerName", co.offServerName);
+        findProp(L"RoundTime", co.offRoundTime);
+        findProp(L"bWaitingForPlayers", co.offWaiting, &co.maskWaiting);
+        findProp(L"ObjectiveNames", co.offObjNames);
+        findProp(L"ObjectiveStatus", co.offObjStatus);
+        findProp(L"ObjectiveHidden", co.offObjHidden);
+        findProp(L"TimedObjectiveIndex", co.offTimedObjIdx);
+        findProp(L"SpecialTime", co.offSpecialTime);
+        findProp(L"DiffusedBombs", co.offDiffusedBombs);
+        findProp(L"TotalNumberOfBombs", co.offTotalBombs);
     }
-    if (ClassInheritsNameI(cls, L"SwatGameInfo")) {
-        FindPropertyInClass(cls, L"GameMode", co.offGameMode);
-        FindPropertyInClass(cls, L"Repo", co.offRepo);
-        FindPropertyInClass(cls, L"bAlreadyEnded", co.offAlreadyEnded, &co.maskAlreadyEnded);
+    if (inherits(L"SwatGameInfo")) {
+        findProp(L"GameMode", co.offGameMode);
+        findProp(L"Repo", co.offRepo);
+        findProp(L"bAlreadyEnded", co.offAlreadyEnded, &co.maskAlreadyEnded);
     }
-    if (ClassInheritsNameI(cls, L"SwatRepo")) {
-        FindPropertyInClass(cls, L"NetRoundInProgress", co.offNetRoundInProg, &co.maskNetRoundInProg);
-        FindPropertyInClass(cls, L"GuiConfig", co.offGuiConfig);
-        FindPropertyInClass(cls, L"Procedures", co.offRepoProcedures);
+    if (inherits(L"SwatRepo")) {
+        findProp(L"NetRoundInProgress", co.offNetRoundInProg, &co.maskNetRoundInProg);
+        findProp(L"GuiConfig", co.offGuiConfig);
+        findProp(L"Procedures", co.offRepoProcedures);
     }
-    if (ClassInheritsNameI(cls, L"Procedures")) {
-        FindPropertyInClass(cls, L"Procedures", co.offProceduresList);
+    if (inherits(L"Procedures")) {
+        findProp(L"Procedures", co.offProceduresList);
     }
     if (co.isProcedure) {
         if (ContainsAsciiI(co.className, "NoUnauthorizedUseOfDeadlyForce")) {
             co.procRoeCode = "udf";
-            FindPropertyInClass(cls, L"KilledEnemies", co.offProcArr);
+            findProp(L"KilledEnemies", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoUnauthorizedUseOfForce")) {
             co.procRoeCode = "uof";
-            FindPropertyInClass(cls, L"IncapacitatedEnemies", co.offProcArr);
+            findProp(L"IncapacitatedEnemies", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoHostageKilled")) {
             co.procRoeCode = "hk";
-            FindPropertyInClass(cls, L"KilledHostages", co.offProcArr);
+            findProp(L"KilledHostages", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoHostageIncapacitated")) {
             co.procRoeCode = "hi";
-            FindPropertyInClass(cls, L"IncapacitatedHostages", co.offProcArr);
+            findProp(L"IncapacitatedHostages", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoHostgeInjured") || ContainsAsciiI(co.className, "NoHostageInjured")) {
             co.procRoeCode = "hj";
-            FindPropertyInClass(cls, L"InjuredHostages", co.offProcArr);
+            findProp(L"InjuredHostages", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "AllCiviliansUnharmed")) {
             co.procRoeCode = "hj_allciv"; // SEF_FR / FR&BFHLR per-hostage array fallback when NoHostgeInjured does not exist
-            FindPropertyInClass(cls, L"InjuredCivilians", co.offProcArr);
+            findProp(L"InjuredCivilians", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoCiviliansInjured")) {
             co.procRoeCode = "hj_civ"; // Vanilla/TSS fallback when NoHostgeInjured does not exist
-            FindPropertyInClass(cls, L"AnyoneDamaged", co.offProcAnyoneDmg, &co.maskProcAnyoneDmg);
+            findProp(L"AnyoneDamaged", co.offProcAnyoneDmg, &co.maskProcAnyoneDmg);
         } else if (ContainsAsciiI(co.className, "NoOfficerIncapacitated")) {
             co.procRoeCode = "oi";
-            FindPropertyInClass(cls, L"IncapacitatedOfficers", co.offProcArr);
+            findProp(L"IncapacitatedOfficers", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoOfficerInjured")) {
             co.procRoeCode = "oj";
-            FindPropertyInClass(cls, L"InjuredOfficers", co.offProcArr);
+            findProp(L"InjuredOfficers", co.offProcArr);
         } else if (ContainsAsciiI(co.className, "NoOfficerTased")) {
             co.procRoeCode = "ot";
-            FindPropertyInClass(cls, L"numInfractions", co.offProcNumInf);
+            findProp(L"numInfractions", co.offProcNumInf);
         } else if (ContainsAsciiI(co.className, "NoForcedArrest")) {
             co.procRoeCode = "fa";
-            FindPropertyInClass(cls, L"numInfractions", co.offProcNumInf);
+            findProp(L"numInfractions", co.offProcNumInf);
         }
     }
-    if (ClassInheritsNameI(cls, L"SwatGUIConfig")) {
-        FindPropertyInClass(cls, L"SwatGameState", co.offSwatGameState);
+    if (inherits(L"SwatGUIConfig")) {
+        findProp(L"SwatGameState", co.offSwatGameState);
     }
-    if (ClassInheritsNameI(cls, L"Pawn")) {
-        FindPropertyInClass(cls, L"Health", co.offHealth);
-        FindPropertyInClass(cls, L"PlayerReplicationInfo", co.offPRI);
-        FindPropertyInClass(cls, L"bIsCrouched", co.offCrouched, &co.maskCrouched);
-        FindPropertyInClass(cls, L"bIsWalking", co.offIsWalking, &co.maskIsWalking);
-        FindPropertyInClass(cls, L"bArrested", co.offArrested, &co.maskArrested);
-        FindPropertyInClass(cls, L"bArrestedOnFloor", co.offArrestedOnFloor, &co.maskArrestedOnFloor);
-        FindPropertyInClass(cls, L"BeingArrested", co.offBeingArrested, &co.maskBeingArrested);
-        FindPropertyInClass(cls, L"bIsFlashbanged", co.offFlash, &co.maskFlash);
-        FindPropertyInClass(cls, L"bIsGassed", co.offGas, &co.maskGas);
-        FindPropertyInClass(cls, L"bIsPepperSprayed", co.offPepper, &co.maskPepper);
-        FindPropertyInClass(cls, L"bIsStung", co.offStung, &co.maskStung);
-        FindPropertyInClass(cls, L"HitEvent", co.offHitEvent, &co.maskHitEvent);
-        FindPropertyInClass(cls, L"bIsTased", co.offTased, &co.maskTased);
-        FindPropertyInClass(cls, L"bIsStunnedByC2", co.offStunC2, &co.maskStunC2);
-        FindPropertyInClass(cls, L"LoadOut", co.offLoadOut);
-        FindPropertyInClass(cls, L"TeamNumber", co.offTeamNum);
-        FindPropertyInClass(cls, L"SwatPlayerID", co.offSwatPlayerId);
-        FindPropertyInClass(cls, L"ArrestedBy", co.offArrestedBy);
-        FindPropertyInClass(cls, L"bThisPlayerIsTheVIP", co.offVipBool, &co.maskVipBool);
-        FindPropertyInClass(cls, L"bThisPlayerHasTheItem", co.offHasItem, &co.maskHasItem);
-        FindPropertyInClass(cls, L"bHasBeenReportedToTOC", co.offReportedToTOC, &co.maskReportedToTOC);
-        FindPropertyInClass(cls, L"bIsCompliant", co.offIsCompliant, &co.maskIsCompliant);
-        FindPropertyInClass(cls, L"bIsIncapacitated", co.offIsIncapacitated, &co.maskIsIncapacitated);
+    if (inherits(L"Pawn")) {
+        findProp(L"Health", co.offHealth);
+        findProp(L"PlayerReplicationInfo", co.offPRI);
+        findProp(L"bIsCrouched", co.offCrouched, &co.maskCrouched);
+        findProp(L"bIsWalking", co.offIsWalking, &co.maskIsWalking);
+        findProp(L"bArrested", co.offArrested, &co.maskArrested);
+        findProp(L"bArrestedOnFloor", co.offArrestedOnFloor, &co.maskArrestedOnFloor);
+        findProp(L"BeingArrested", co.offBeingArrested, &co.maskBeingArrested);
+        findProp(L"bIsFlashbanged", co.offFlash, &co.maskFlash);
+        findProp(L"bIsGassed", co.offGas, &co.maskGas);
+        findProp(L"bIsPepperSprayed", co.offPepper, &co.maskPepper);
+        findProp(L"bIsStung", co.offStung, &co.maskStung);
+        findProp(L"HitEvent", co.offHitEvent, &co.maskHitEvent);
+        findProp(L"bIsTased", co.offTased, &co.maskTased);
+        findProp(L"bIsStunnedByC2", co.offStunC2, &co.maskStunC2);
+        findProp(L"LoadOut", co.offLoadOut);
+        findProp(L"TeamNumber", co.offTeamNum);
+        findProp(L"SwatPlayerID", co.offSwatPlayerId);
+        findProp(L"ArrestedBy", co.offArrestedBy);
+        findProp(L"bThisPlayerIsTheVIP", co.offVipBool, &co.maskVipBool);
+        findProp(L"bThisPlayerHasTheItem", co.offHasItem, &co.maskHasItem);
+        findProp(L"bHasBeenReportedToTOC", co.offReportedToTOC, &co.maskReportedToTOC);
+        findProp(L"bIsCompliant", co.offIsCompliant, &co.maskIsCompliant);
+        findProp(L"bIsIncapacitated", co.offIsIncapacitated, &co.maskIsIncapacitated);
         if (co.isSwatEnemy) {
-            FindPropertyInClass(cls, L"bThreat", co.offEnemyThreat, &co.maskEnemyThreat);
+            findProp(L"bThreat", co.offEnemyThreat, &co.maskEnemyThreat);
         }
-        FindPropertyInClass(cls, L"CurrentState", co.offCurrentState);
-        FindPropertyInClass(cls, L"PrimaryWeapon", co.offPrimaryWep);
-        FindPropertyInClass(cls, L"BackupWeapon", co.offBackupWep);
-        FindPropertyInClass(cls, L"OfficerFriendlyName", co.offOfficerFriendlyName);
+        findProp(L"CurrentState", co.offCurrentState);
+        findProp(L"PrimaryWeapon", co.offPrimaryWep);
+        findProp(L"BackupWeapon", co.offBackupWep);
+        findProp(L"OfficerFriendlyName", co.offOfficerFriendlyName);
         if (co.isSniperPawn) {
-            FindPropertyInClass(cls, L"SniperName", co.offSniperName);
-            FindPropertyInClass(cls, L"SniperRifle", co.offSniperRifle);
-            FindPropertyInClass(cls, L"InitialRotation", co.offSniperInitRot);
-            FindPropertyInClass(cls, L"bReloading", co.offSniperReloading, &co.maskSniperReloading);
+            findProp(L"SniperName", co.offSniperName);
+            findProp(L"SniperRifle", co.offSniperRifle);
+            findProp(L"InitialRotation", co.offSniperInitRot);
+            findProp(L"bReloading", co.offSniperReloading, &co.maskSniperReloading);
         }
-        FindPropertyInClass(cls, L"ThrowHeldTime", co.offThrowHeldTime);
-        FindPropertyInClass(cls, L"LeanState", co.offLeanState);
-        FindPropertyInClass(cls, L"LeanAlpha", co.offLeanAlpha);
-        FindPropertyInClass(cls, L"LWS", co.offLWS);
-        FindPropertyInClass(cls, L"bShoulderLook", co.offShoulderLook, &co.maskShoulderLook);
-        FindPropertyInClass(cls, L"Controller", co.offController);
-        FindPropertyInClass(cls, L"EyeHeight", co.offEyeHeight);
-        FindPropertyInClass(cls, L"BaseEyeHeight", co.offBaseEyeHeight);
-        FindPropertyInClass(cls, L"LastAimRotator", co.offLastAimRot);
-        FindPropertyInClass(cls, L"AnimAimRotator", co.offAnimAimRot);
-        FindPropertyInClass(cls, L"CurrentWeaponTarget", co.offCurrentWeaponTarget);
+        findProp(L"ThrowHeldTime", co.offThrowHeldTime);
+        findProp(L"LeanState", co.offLeanState);
+        findProp(L"LeanAlpha", co.offLeanAlpha);
+        findProp(L"LWS", co.offLWS);
+        findProp(L"bShoulderLook", co.offShoulderLook, &co.maskShoulderLook);
+        findProp(L"Controller", co.offController);
+        findProp(L"EyeHeight", co.offEyeHeight);
+        findProp(L"BaseEyeHeight", co.offBaseEyeHeight);
+        findProp(L"LastAimRotator", co.offLastAimRot);
+        findProp(L"AnimAimRotator", co.offAnimAimRot);
+        findProp(L"CurrentWeaponTarget", co.offCurrentWeaponTarget);
         if (co.isSwatPlayer) {
-            FindPropertyInClass(cls, L"GivenFlashbangs", co.offGivenFlashbangs);
-            FindPropertyInClass(cls, L"GivenGas", co.offGivenGas);
-            FindPropertyInClass(cls, L"GivenStinger", co.offGivenStinger);
-            FindPropertyInClass(cls, L"GivenC2", co.offGivenC2);
-            FindPropertyInClass(cls, L"GivenWedge", co.offGivenWedge);
-            FindPropertyInClass(cls, L"GivenPepperSpray", co.offGivenPepperSpray);
+            findProp(L"GivenFlashbangs", co.offGivenFlashbangs);
+            findProp(L"GivenGas", co.offGivenGas);
+            findProp(L"GivenStinger", co.offGivenStinger);
+            findProp(L"GivenC2", co.offGivenC2);
+            findProp(L"GivenWedge", co.offGivenWedge);
+            findProp(L"GivenPepperSpray", co.offGivenPepperSpray);
         }
         // SwatAI (Officers + Suspects + Hostages) CommanderGoal + SwatAICharacter stun timers
-        FindPropertyInClass(cls, L"Commander", co.offAiCommander);
-        FindPropertyInClass(cls, L"LastTimeFlashBanged", co.offLastTimeFlash);
-        FindPropertyInClass(cls, L"FlashBangedDuration", co.offFlashDur);
-        FindPropertyInClass(cls, L"LastTimeGassed", co.offLastTimeGas);
-        if (co.offLastTimeGas < 0) FindPropertyInClass(cls, L"LastGassedTime", co.offLastTimeGas);
-        FindPropertyInClass(cls, L"GassedDuration", co.offGasDur);
-        if (co.offGasDur < 0) FindPropertyInClass(cls, L"LastGassedDuration", co.offGasDur);
-        FindPropertyInClass(cls, L"LastTimePepperSprayed", co.offLastTimePepper);
-        if (co.offLastTimePepper < 0) FindPropertyInClass(cls, L"LastPepperedTime", co.offLastTimePepper);
-        FindPropertyInClass(cls, L"PepperSprayedDuration", co.offPepperDur);
-        if (co.offPepperDur < 0) FindPropertyInClass(cls, L"LastPepperedDuration", co.offPepperDur);
-        FindPropertyInClass(cls, L"LastTimeStung", co.offLastTimeStung);
-        if (co.offLastTimeStung < 0) FindPropertyInClass(cls, L"LastStungTime", co.offLastTimeStung);
-        FindPropertyInClass(cls, L"StungDuration", co.offStungDur);
-        if (co.offStungDur < 0) FindPropertyInClass(cls, L"LastStungDuration", co.offStungDur);
-        FindPropertyInClass(cls, L"LastTimeTased", co.offLastTimeTased);
-        if (co.offLastTimeTased < 0) FindPropertyInClass(cls, L"LastTasedTime", co.offLastTimeTased);
-        FindPropertyInClass(cls, L"TasedDuration", co.offTasedDur);
-        if (co.offTasedDur < 0) FindPropertyInClass(cls, L"LastTasedDuration", co.offTasedDur);
-        FindPropertyInClass(cls, L"LastStingWeapon", co.offLastStingWeapon);
-        FindPropertyInClass(cls, L"LastTimeStunnedByC2", co.offLastTimeC2);
-        FindPropertyInClass(cls, L"StunnedByC2Duration", co.offC2Dur);
-        FindPropertyInClass(cls, L"CurrentEffectEventName", co.offCurEffectEventName);
-        FindPropertyInClass(cls, L"CurrentSeed", co.offCurEffectSeed);
-        FindPropertyInClass(cls, L"bEffectEventStillPlaying", co.offEffectStillPlaying, &co.maskEffectStillPlaying);
+        findProp(L"Commander", co.offAiCommander);
+        findProp(L"LastTimeFlashBanged", co.offLastTimeFlash);
+        findProp(L"FlashBangedDuration", co.offFlashDur);
+        findProp(L"LastTimeGassed", co.offLastTimeGas);
+        if (co.offLastTimeGas < 0) findProp(L"LastGassedTime", co.offLastTimeGas);
+        findProp(L"GassedDuration", co.offGasDur);
+        if (co.offGasDur < 0) findProp(L"LastGassedDuration", co.offGasDur);
+        findProp(L"LastTimePepperSprayed", co.offLastTimePepper);
+        if (co.offLastTimePepper < 0) findProp(L"LastPepperedTime", co.offLastTimePepper);
+        findProp(L"PepperSprayedDuration", co.offPepperDur);
+        if (co.offPepperDur < 0) findProp(L"LastPepperedDuration", co.offPepperDur);
+        findProp(L"LastTimeStung", co.offLastTimeStung);
+        if (co.offLastTimeStung < 0) findProp(L"LastStungTime", co.offLastTimeStung);
+        findProp(L"StungDuration", co.offStungDur);
+        if (co.offStungDur < 0) findProp(L"LastStungDuration", co.offStungDur);
+        findProp(L"LastTimeTased", co.offLastTimeTased);
+        if (co.offLastTimeTased < 0) findProp(L"LastTasedTime", co.offLastTimeTased);
+        findProp(L"TasedDuration", co.offTasedDur);
+        if (co.offTasedDur < 0) findProp(L"LastTasedDuration", co.offTasedDur);
+        findProp(L"LastStingWeapon", co.offLastStingWeapon);
+        findProp(L"LastTimeStunnedByC2", co.offLastTimeC2);
+        findProp(L"StunnedByC2Duration", co.offC2Dur);
+        findProp(L"CurrentEffectEventName", co.offCurEffectEventName);
+        findProp(L"CurrentSeed", co.offCurEffectSeed);
+        findProp(L"bEffectEventStillPlaying", co.offEffectStillPlaying, &co.maskEffectStillPlaying);
 
-        co.fnGetActiveItem = FindUFunctionInClass(cls, L"GetActiveItem");
-        co.fnIsDead = FindUFunctionInClass(cls, L"IsDead");
-        co.fnIsIncapacitated = FindUFunctionInClass(cls, L"IsIncapacitated");
-        co.fnIsArrested = FindUFunctionInClass(cls, L"IsArrested");
-        co.fnIsCompliant = FindUFunctionInClass(cls, L"IsCompliant");
-        co.fnHasBeenForcedArrested = FindUFunctionInClass(cls, L"HasBeenForcedArrested");
-        co.fnHasFiredWeapon = FindUFunctionInClass(cls, L"HasFiredWeaponEquipped");
-        co.fnIsNonReportable = FindUFunctionInClass(cls, L"FRTEIsNonReportableSuspect");
-        co.fnShouldPlayWalking = FindUFunctionInClass(cls, L"ShouldPlayWalkingAnimations");
-        co.fnIsLowerBodyInjured = FindUFunctionInClass(cls, L"IsLowerBodyInjured");
-        co.fnCanBeArrestedNow = FindUFunctionInClass(cls, L"CanBeArrestedNow");
-        co.fnIsStunned = FindUFunctionInClass(cls, L"IsStunned");
-        co.fnIsFlashbanged = FindUFunctionInClass(cls, L"IsFlashbanged");
-        co.fnIsGassed = FindUFunctionInClass(cls, L"IsGassed");
-        co.fnIsPepperSprayed = FindUFunctionInClass(cls, L"IsPepperSprayed");
-        co.fnIsStung = FindUFunctionInClass(cls, L"IsStung");
-        co.fnIsTased = FindUFunctionInClass(cls, L"IsTased");
-        co.fnIsStunnedByC2 = FindUFunctionInClass(cls, L"IsStunnedByC2");
-        co.fnGetCommanderAction = FindUFunctionInClass(cls, L"GetCommanderAction");
-        co.fnIsInProcessOfThrowing = FindUFunctionInClass(cls, L"IsInProcessOfThrowing");
-        co.fnCanThrowPrep = FindUFunctionInClass(cls, L"CanThrowPrep");
-        co.fnGetTeamNumber = FindUFunctionInClass(cls, L"GetTeamNumber");
+        co.fnGetActiveItem = findFunc(L"GetActiveItem");
+        co.fnIsDead = findFunc(L"IsDead");
+        co.fnIsIncapacitated = findFunc(L"IsIncapacitated");
+        co.fnIsArrested = findFunc(L"IsArrested");
+        co.fnIsCompliant = findFunc(L"IsCompliant");
+        co.fnHasBeenForcedArrested = findFunc(L"HasBeenForcedArrested");
+        co.fnHasFiredWeapon = findFunc(L"HasFiredWeaponEquipped");
+        co.fnIsNonReportable = findFunc(L"FRTEIsNonReportableSuspect");
+        co.fnShouldPlayWalking = findFunc(L"ShouldPlayWalkingAnimations");
+        co.fnIsLowerBodyInjured = findFunc(L"IsLowerBodyInjured");
+        co.fnCanBeArrestedNow = findFunc(L"CanBeArrestedNow");
+        co.fnIsStunned = findFunc(L"IsStunned");
+        co.fnIsFlashbanged = findFunc(L"IsFlashbanged");
+        co.fnIsGassed = findFunc(L"IsGassed");
+        co.fnIsPepperSprayed = findFunc(L"IsPepperSprayed");
+        co.fnIsStung = findFunc(L"IsStung");
+        co.fnIsTased = findFunc(L"IsTased");
+        co.fnIsStunnedByC2 = findFunc(L"IsStunnedByC2");
+        co.fnGetCommanderAction = findFunc(L"GetCommanderAction");
+        co.fnIsInProcessOfThrowing = findFunc(L"IsInProcessOfThrowing");
+        co.fnCanThrowPrep = findFunc(L"CanThrowPrep");
+        co.fnGetTeamNumber = findFunc(L"GetTeamNumber");
     }
     if (co.isController) {
-        FindPropertyInClass(cls, L"PlayerReplicationInfo", co.offPRI);
-        FindPropertyInClass(cls, L"Pawn", co.offControllerPawn);
-        FindPropertyInClass(cls, L"ComplianceTimer", co.offComplianceTimer);
+        findProp(L"PlayerReplicationInfo", co.offPRI);
+        findProp(L"Pawn", co.offControllerPawn);
+        findProp(L"ComplianceTimer", co.offComplianceTimer);
     }
-    if (ClassInheritsNameI(cls, L"Timer")) {
-        FindPropertyInClass(cls, L"LastStartTime", co.offTimerLastStart);
-        FindPropertyInClass(cls, L"Running", co.offTimerRunning, &co.maskTimerRunning);
+    if (inherits(L"Timer")) {
+        findProp(L"LastStartTime", co.offTimerLastStart);
+        findProp(L"Running", co.offTimerRunning, &co.maskTimerRunning);
     }
-    if (co.isSpeechAction || ClassInheritsNameI(cls, L"AI_CharacterAction") || ClassInheritsNameI(cls, L"SwatCharacterAction")) {
-        if (!FindPropertyInClass(cls, L"m_pawn", co.offActionPawn)) {
-            FindPropertyInClass(cls, L"pawn", co.offActionPawn);
+    if (co.isSpeechAction || inherits(L"AI_CharacterAction") || inherits(L"SwatCharacterAction")) {
+        if (!findProp(L"m_pawn", co.offActionPawn)) {
+            findProp(L"pawn", co.offActionPawn);
         }
     }
-    if (ClassInheritsNameI(cls, L"AI_Goal")) {
-        FindPropertyInClass(cls, L"achievingAction", co.offGoalAction);
-        FindPropertyInClass(cls, L"bDeleted", co.offGoalDeleted, &co.maskGoalDeleted);
-        FindPropertyInClass(cls, L"bGoalFailed", co.offGoalFailed, &co.maskGoalFailed);
-        FindPropertyInClass(cls, L"bGoalAchieved", co.offGoalAchieved, &co.maskGoalAchieved);
-        FindPropertyInClass(cls, L"isMelee", co.offStungIsMelee, &co.maskStungIsMelee);
-        FindPropertyInClass(cls, L"StingGrenade", co.offStungGrenade);
-        co.fnGoalHasCompleted = FindUFunctionInClass(cls, L"hasCompleted");
+    if (inherits(L"AI_Goal")) {
+        findProp(L"achievingAction", co.offGoalAction);
+        findProp(L"bDeleted", co.offGoalDeleted, &co.maskGoalDeleted);
+        findProp(L"bGoalFailed", co.offGoalFailed, &co.maskGoalFailed);
+        findProp(L"bGoalAchieved", co.offGoalAchieved, &co.maskGoalAchieved);
+        findProp(L"isMelee", co.offStungIsMelee, &co.maskStungIsMelee);
+        findProp(L"StingGrenade", co.offStungGrenade);
+        co.fnGoalHasCompleted = findFunc(L"hasCompleted");
     }
-    if (ClassInheritsNameI(cls, L"CommanderAction")) {
-        FindPropertyInClass(cls, L"CurrentFlashbangedGoal", co.offCmdFlashGoal);
-        FindPropertyInClass(cls, L"CurrentGassedGoal", co.offCmdGasGoal);
-        FindPropertyInClass(cls, L"CurrentPepperSprayedGoal", co.offCmdPepperGoal);
-        FindPropertyInClass(cls, L"CurrentStungGoal", co.offCmdStungGoal);
-        FindPropertyInClass(cls, L"CurrentTasedGoal", co.offCmdTasedGoal);
-        FindPropertyInClass(cls, L"CurrentStunnedByC2Goal", co.offCmdC2Goal);
+    if (inherits(L"CommanderAction")) {
+        findProp(L"CurrentFlashbangedGoal", co.offCmdFlashGoal);
+        findProp(L"CurrentGassedGoal", co.offCmdGasGoal);
+        findProp(L"CurrentPepperSprayedGoal", co.offCmdPepperGoal);
+        findProp(L"CurrentStungGoal", co.offCmdStungGoal);
+        findProp(L"CurrentTasedGoal", co.offCmdTasedGoal);
+        findProp(L"CurrentStunnedByC2Goal", co.offCmdC2Goal);
     }
-    if (ClassInheritsNameI(cls, L"PlayerReplicationInfo")) {
-        FindPropertyInClass(cls, L"PlayerName", co.offPlayerName);
-        FindPropertyInClass(cls, L"Team", co.offTeamObj);
-        FindPropertyInClass(cls, L"PlayerID", co.offPlayerId);
-        FindPropertyInClass(cls, L"SwatPlayerID", co.offSwatPlayerId);
-        FindPropertyInClass(cls, L"bIsTheVIP", co.offPriVip, &co.maskPriVip);
-        FindPropertyInClass(cls, L"IsLeader", co.offPriLeader, &co.maskPriLeader);
-        FindPropertyInClass(cls, L"bIsDead", co.offPriDead, &co.maskPriDead);
-        FindPropertyInClass(cls, L"bIsSpectator", co.offPriSpec, &co.maskPriSpec);
-        FindPropertyInClass(cls, L"bOnlySpectator", co.offPriOnlySpec, &co.maskPriOnlySpec);
+    if (inherits(L"PlayerReplicationInfo")) {
+        findProp(L"PlayerName", co.offPlayerName);
+        findProp(L"Team", co.offTeamObj);
+        findProp(L"PlayerID", co.offPlayerId);
+        findProp(L"SwatPlayerID", co.offSwatPlayerId);
+        findProp(L"bIsTheVIP", co.offPriVip, &co.maskPriVip);
+        findProp(L"IsLeader", co.offPriLeader, &co.maskPriLeader);
+        findProp(L"bIsDead", co.offPriDead, &co.maskPriDead);
+        findProp(L"bIsSpectator", co.offPriSpec, &co.maskPriSpec);
+        findProp(L"bOnlySpectator", co.offPriOnlySpec, &co.maskPriOnlySpec);
     }
-    if (ClassInheritsNameI(cls, L"TeamInfo")) {
-        FindPropertyInClass(cls, L"TeamIndex", co.offTeamIndex);
-        co.isTeamCoopBlue = ClassInheritsNameI(cls, L"NetTeamCoopBlue");
-        co.isTeamCoopRed = ClassInheritsNameI(cls, L"NetTeamCoopRed");
-        co.isTeamCoopSuspects = ClassInheritsNameI(cls, L"NetTeamCoopSuspects");
-        co.isTeamPvpSwat = ClassInheritsNameI(cls, L"NetTeamA");
-        co.isTeamPvpSuspects = ClassInheritsNameI(cls, L"NetTeamB");
-        co.fnTeamGetTeamNumber = FindUFunctionInClass(cls, L"GetTeamNumber");
+    if (inherits(L"TeamInfo")) {
+        findProp(L"TeamIndex", co.offTeamIndex);
+        co.isTeamCoopBlue = inherits(L"NetTeamCoopBlue");
+        co.isTeamCoopRed = inherits(L"NetTeamCoopRed");
+        co.isTeamCoopSuspects = inherits(L"NetTeamCoopSuspects");
+        co.isTeamPvpSwat = inherits(L"NetTeamA");
+        co.isTeamPvpSuspects = inherits(L"NetTeamB");
+        co.fnTeamGetTeamNumber = findFunc(L"GetTeamNumber");
     }
-    if (ClassInheritsNameI(cls, L"LoadOut")) {
-        FindPropertyInClass(cls, L"PocketEquipment", co.offPocketEquip);
-        FindPropertyInClass(cls, L"GivenEquipment", co.offGivenEquip);
+    if (inherits(L"LoadOut")) {
+        findProp(L"PocketEquipment", co.offPocketEquip);
+        findProp(L"GivenEquipment", co.offGivenEquip);
     }
-    if (ClassInheritsNameI(cls, L"HandheldEquipment") || ClassInheritsNameI(cls, L"ProtectiveEquipment") ||
-        ClassInheritsNameI(cls, L"Ammunition") || ClassInheritsNameI(cls, L"Equipment")) {
-        FindPropertyInClass(cls, L"FriendlyName", co.offFriendlyName);
-        FindPropertyInClass(cls, L"Ammo", co.offWepAmmo);
-        FindPropertyInClass(cls, L"NextFireTime", co.offNextFireTime);
-        FindPropertyInClass(cls, L"Range", co.offWepRange);
-        FindPropertyInClass(cls, L"AimError", co.offAimError);
-        FindPropertyInClass(cls, L"StandingAimError", co.offStandingAimError);
-        FindPropertyInClass(cls, L"bCanShootThroughGlass", co.offCanShootThroughGlass, &co.maskCanShootThroughGlass);
-        FindPropertyInClass(cls, L"MuzzleVelocity", co.offMuzzleVelocity);
-        FindPropertyInClass(cls, L"bPenetratesDoors", co.offPenetratesDoors, &co.maskPenetratesDoors);
-        FindPropertyInClass(cls, L"bPenetratesDoor", co.offShotgunPenDoor, &co.maskShotgunPenDoor);
-        FindPropertyInClass(cls, L"bIsLessLethal", co.offWepIsLessLethal, &co.maskWepIsLessLethal);
-        FindPropertyInClass(cls, L"Available", co.offAvailable, &co.maskAvailable);
-        FindPropertyInClass(cls, L"AvailableCount", co.offAvailableCount);
-        FindPropertyInClass(cls, L"MeleeingStatus", co.offMeleeingStatus);
-        co.fnIsBeingUsed = FindUFunctionInClass(cls, L"IsBeingUsed");
+    if (inherits(L"HandheldEquipment") || inherits(L"ProtectiveEquipment") ||
+        inherits(L"Ammunition") || inherits(L"Equipment")) {
+        findProp(L"FriendlyName", co.offFriendlyName);
+        findProp(L"Ammo", co.offWepAmmo);
+        findProp(L"NextFireTime", co.offNextFireTime);
+        findProp(L"Range", co.offWepRange);
+        findProp(L"AimError", co.offAimError);
+        findProp(L"StandingAimError", co.offStandingAimError);
+        findProp(L"bCanShootThroughGlass", co.offCanShootThroughGlass, &co.maskCanShootThroughGlass);
+        findProp(L"MuzzleVelocity", co.offMuzzleVelocity);
+        findProp(L"bPenetratesDoors", co.offPenetratesDoors, &co.maskPenetratesDoors);
+        findProp(L"bPenetratesDoor", co.offShotgunPenDoor, &co.maskShotgunPenDoor);
+        findProp(L"bIsLessLethal", co.offWepIsLessLethal, &co.maskWepIsLessLethal);
+        findProp(L"Available", co.offAvailable, &co.maskAvailable);
+        findProp(L"AvailableCount", co.offAvailableCount);
+        findProp(L"MeleeingStatus", co.offMeleeingStatus);
+        co.fnIsBeingUsed = findFunc(L"IsBeingUsed");
         if (co.isQualifiedUse) {
-            FindPropertyInClass(cls, L"UseBeginTime", co.offUseBeginTime);
-            FindPropertyInClass(cls, L"Interrupted", co.offInterrupted, &co.maskInterrupted);
-            FindPropertyInClass(cls, L"Other", co.offEquipOther);
-            co.fnCalcQualifyDuration = FindUFunctionInClass(cls, L"CalcQualifyDuration");
-            co.fnGetQualifyDuration = FindUFunctionInClass(cls, L"GetQualifyDuration");
+            findProp(L"UseBeginTime", co.offUseBeginTime);
+            findProp(L"Interrupted", co.offInterrupted, &co.maskInterrupted);
+            findProp(L"Other", co.offEquipOther);
+            co.fnCalcQualifyDuration = findFunc(L"CalcQualifyDuration");
+            co.fnGetQualifyDuration = findFunc(L"GetQualifyDuration");
         }
-        co.fnIsAvailable = FindUFunctionInClass(cls, L"IsAvailable");
-        co.fnGetAvailableCount = FindUFunctionInClass(cls, L"GetAvailableCount");
-        co.fnRoundsRemaining = FindUFunctionInClass(cls, L"RoundsRemainingBeforeReload");
+        co.fnIsAvailable = findFunc(L"IsAvailable");
+        co.fnGetAvailableCount = findFunc(L"GetAvailableCount");
+        co.fnRoundsRemaining = findFunc(L"RoundsRemainingBeforeReload");
 
-        co.isClipAmmo = ClassInheritsNameI(cls, L"ClipBasedAmmo");
-        co.isRoundAmmo = ClassInheritsNameI(cls, L"RoundBasedAmmo");
-        co.isNoAmmo = ClassInheritsNameI(cls, L"NoAmmo") ||
-                      ClassInheritsNameI(cls, L"LessLethalNoAmmo") ||
-                      ClassInheritsNameI(cls, L"BatteringRamAmmo");
+        co.isClipAmmo = inherits(L"ClipBasedAmmo");
+        co.isRoundAmmo = inherits(L"RoundBasedAmmo");
+        co.isNoAmmo = inherits(L"NoAmmo") ||
+                      inherits(L"LessLethalNoAmmo") ||
+                      inherits(L"BatteringRamAmmo");
         if (co.isClipAmmo) {
-            FindPropertyInClass(cls, L"ClipRoundsRemaining", co.offClipRoundsRem);
-            FindPropertyInClass(cls, L"ClipSize", co.offClipSize);
-            FindPropertyInClass(cls, L"CurrentClip", co.offCurrentClip);
-            co.fnGetClipCount = FindUFunctionInClass(cls, L"GetClipCount");
-            co.fnGetCurrentClip = FindUFunctionInClass(cls, L"GetCurrentClip");
-            co.fnGetMagSizeClip = FindUFunctionInClass(cls, L"GetMagazineSize");
+            findProp(L"ClipRoundsRemaining", co.offClipRoundsRem);
+            findProp(L"ClipSize", co.offClipSize);
+            findProp(L"CurrentClip", co.offCurrentClip);
+            co.fnGetClipCount = findFunc(L"GetClipCount");
+            co.fnGetCurrentClip = findFunc(L"GetCurrentClip");
+            co.fnGetMagSizeClip = findFunc(L"GetMagazineSize");
         }
         if (co.isRoundAmmo) {
-            FindPropertyInClass(cls, L"CurrentRounds", co.offCurrentRounds);
-            FindPropertyInClass(cls, L"ReserveRounds", co.offReserveRounds);
-            co.fnGetReserveRounds = FindUFunctionInClass(cls, L"GetReserveRounds");
+            findProp(L"CurrentRounds", co.offCurrentRounds);
+            findProp(L"ReserveRounds", co.offReserveRounds);
+            co.fnGetReserveRounds = findFunc(L"GetReserveRounds");
         }
     }
     if (co.isDeployedWedge || co.isDeployedC2) {
-        FindPropertyInClass(cls, L"AssociatedDoor", co.offAssociatedDoor);
+        findProp(L"AssociatedDoor", co.offAssociatedDoor);
     }
     if (co.isDeployedC2) {
-        FindPropertyInClass(cls, L"CurrentlyDeployed", co.offCurrentlyDeployed, &co.maskCurrentlyDeployed);
-        FindPropertyInClass(cls, L"DamageRadius", co.offC2DmgRad);
-        FindPropertyInClass(cls, L"DamageAngle", co.offC2DmgAng);
-        FindPropertyInClass(cls, L"StunRadius", co.offC2StunRad);
-        FindPropertyInClass(cls, L"StunAngle", co.offC2StunAng);
-        FindPropertyInClass(cls, L"StunDuration", co.offC2StunDur);
-        FindPropertyInClass(cls, L"DeployedBy", co.offC2DeployedBy);
-        FindPropertyInClass(cls, L"BackwardVectorOffset", co.offC2BackVecOff);
+        findProp(L"CurrentlyDeployed", co.offCurrentlyDeployed, &co.maskCurrentlyDeployed);
+        findProp(L"DamageRadius", co.offC2DmgRad);
+        findProp(L"DamageAngle", co.offC2DmgAng);
+        findProp(L"StunRadius", co.offC2StunRad);
+        findProp(L"StunAngle", co.offC2StunAng);
+        findProp(L"StunDuration", co.offC2StunDur);
+        findProp(L"DeployedBy", co.offC2DeployedBy);
+        findProp(L"BackwardVectorOffset", co.offC2BackVecOff);
     }
     if (co.isProjectile) {
-        if (!FindPropertyInClass(cls, L"StunRadius", co.offStunRadius)) {
-            if (!FindPropertyInClass(cls, L"StingRadius", co.offStunRadius)) {
-                FindPropertyInClass(cls, L"DamageRadius", co.offStunRadius);
+        if (!findProp(L"StunRadius", co.offStunRadius)) {
+            if (!findProp(L"StingRadius", co.offStunRadius)) {
+                findProp(L"DamageRadius", co.offStunRadius);
             }
         }
-        FindPropertyInClass(cls, L"DamageRadius", co.offDamageRadius);
-        FindPropertyInClass(cls, L"GasEmissionDuration", co.offGasDuration);
-        FindPropertyInClass(cls, L"DetonatedTime", co.offDetonatedTime);
-        FindPropertyInClass(cls, L"LocationThrown", co.offLocationThrown);
-        FindPropertyInClass(cls, L"FuseTime", co.offFuseTime);
-        FindPropertyInClass(cls, L"TimeThrown", co.offTimeThrown);
-        FindPropertyInClass(cls, L"Radius", co.offGasRadius);
-        FindPropertyInClass(cls, L"ExpansionTime", co.offExpansionTime);
-        FindPropertyInClass(cls, L"CloudRadius", co.offCloudRadius);
-        FindPropertyInClass(cls, L"CloudDuration", co.offCloudDuration);
-        FindPropertyInClass(cls, L"GlowLifetime", co.offGlowLifetime);
-        FindPropertyInClass(cls, L"MPGlowLifetimeMultiplier", co.offMPGlowMult);
-        FindPropertyInClass(cls, L"bWasFired", co.offWasFired, &co.maskWasFired);
-        FindPropertyInClass(cls, L"BounceCount", co.offBounceCount);
-        FindPropertyInClass(cls, L"bSpawnedOnBounce", co.offSpawnedOnBounce, &co.maskSpawnedOnBounce);
-        FindPropertyInClass(cls, L"Physics", co.offPhysics);
-        FindPropertyInClass(cls, L"DrawType", co.offDrawType);
+        findProp(L"DamageRadius", co.offDamageRadius);
+        findProp(L"GasEmissionDuration", co.offGasDuration);
+        findProp(L"DetonatedTime", co.offDetonatedTime);
+        findProp(L"LocationThrown", co.offLocationThrown);
+        findProp(L"FuseTime", co.offFuseTime);
+        findProp(L"TimeThrown", co.offTimeThrown);
+        findProp(L"Radius", co.offGasRadius);
+        findProp(L"ExpansionTime", co.offExpansionTime);
+        findProp(L"CloudRadius", co.offCloudRadius);
+        findProp(L"CloudDuration", co.offCloudDuration);
+        findProp(L"GlowLifetime", co.offGlowLifetime);
+        findProp(L"MPGlowLifetimeMultiplier", co.offMPGlowMult);
+        findProp(L"bWasFired", co.offWasFired, &co.maskWasFired);
+        findProp(L"BounceCount", co.offBounceCount);
+        findProp(L"bSpawnedOnBounce", co.offSpawnedOnBounce, &co.maskSpawnedOnBounce);
+        findProp(L"Physics", co.offPhysics);
+        findProp(L"DrawType", co.offDrawType);
     }
     if (co.isDoor) {
-        FindPropertyInClass(cls, L"bNoDoor", co.offNoDoor, &co.maskNoDoor);
-        FindPropertyInClass(cls, L"DoorModel", co.offDoorModel);
-        FindPropertyInClass(cls, L"LeftHingeDoorModel", co.offLeftModel);
-        FindPropertyInClass(cls, L"RightHingeDoorModel", co.offRightModel);
-        FindPropertyInClass(cls, L"CurrentPosition", co.offDoorCurPos);
-        FindPropertyInClass(cls, L"PendingPosition", co.offDoorPendPos);
-        FindPropertyInClass(cls, L"DesiredPosition", co.offDoorDesPos);
-        FindPropertyInClass(cls, L"ReasonForMove", co.offDoorMoveReason);
-        FindPropertyInClass(cls, L"RamDamage", co.offDoorRamDamage);
-        FindPropertyInClass(cls, L"DeployedWedge", co.offDeployedWedge);
-        FindPropertyInClass(cls, L"DeployedC2ChargeLeft", co.offDeployedC2L);
-        FindPropertyInClass(cls, L"DeployedC2ChargeRight", co.offDeployedC2R);
-        FindPropertyInClass(cls, L"BoobyTrap", co.offDoorBoobyTrap);
-        FindPropertyInClass(cls, L"bIsBoobyTrapped", co.offDoorIsBoobyTrapped, &co.maskDoorIsBoobyTrapped);
-        FindPropertyInClass(cls, L"bBoobyTrapTripped", co.offDoorBoobyTripped, &co.maskDoorBoobyTripped);
-        FindPropertyInClass(cls, L"LastInteractor", co.offLastInteractor);
-        FindPropertyInClass(cls, L"PendingInteractor", co.offPendingInteractor);
+        findProp(L"bNoDoor", co.offNoDoor, &co.maskNoDoor);
+        findProp(L"DoorModel", co.offDoorModel);
+        findProp(L"LeftHingeDoorModel", co.offLeftModel);
+        findProp(L"RightHingeDoorModel", co.offRightModel);
+        findProp(L"CurrentPosition", co.offDoorCurPos);
+        findProp(L"PendingPosition", co.offDoorPendPos);
+        findProp(L"DesiredPosition", co.offDoorDesPos);
+        findProp(L"ReasonForMove", co.offDoorMoveReason);
+        findProp(L"RamDamage", co.offDoorRamDamage);
+        findProp(L"DeployedWedge", co.offDeployedWedge);
+        findProp(L"DeployedC2ChargeLeft", co.offDeployedC2L);
+        findProp(L"DeployedC2ChargeRight", co.offDeployedC2R);
+        findProp(L"BoobyTrap", co.offDoorBoobyTrap);
+        findProp(L"bIsBoobyTrapped", co.offDoorIsBoobyTrapped, &co.maskDoorIsBoobyTrapped);
+        findProp(L"bBoobyTrapTripped", co.offDoorBoobyTripped, &co.maskDoorBoobyTripped);
+        findProp(L"LastInteractor", co.offLastInteractor);
+        findProp(L"PendingInteractor", co.offPendingInteractor);
 
-        co.fnGetDoorwayWidth = FindUFunctionInClass(cls, L"GetDoorwayWidth");
-        co.fnIsEmptyDoorway = FindUFunctionInClass(cls, L"IsEmptyDoorway");
-        co.fnIsBroken = FindUFunctionInClass(cls, L"IsBroken");
-        co.fnIsOpen = FindUFunctionInClass(cls, L"IsOpen");
-        co.fnIsOpenLeft = FindUFunctionInClass(cls, L"IsOpenLeft");
-        co.fnIsOpenRight = FindUFunctionInClass(cls, L"IsOpenRight");
-        co.fnIsOpening = FindUFunctionInClass(cls, L"IsOpening");
-        co.fnIsOpeningLeft = FindUFunctionInClass(cls, L"IsOpeningLeft");
-        co.fnIsOpeningRight = FindUFunctionInClass(cls, L"IsOpeningRight");
-        co.fnIsClosing = FindUFunctionInClass(cls, L"IsClosing");
-        co.fnIsClosed = FindUFunctionInClass(cls, L"IsClosed");
-        co.fnIsLocked = FindUFunctionInClass(cls, L"IsLocked");
-        co.fnIsWedged = FindUFunctionInClass(cls, L"IsWedged");
+        co.fnGetDoorwayWidth = findFunc(L"GetDoorwayWidth");
+        co.fnIsEmptyDoorway = findFunc(L"IsEmptyDoorway");
+        co.fnIsBroken = findFunc(L"IsBroken");
+        co.fnIsOpen = findFunc(L"IsOpen");
+        co.fnIsOpenLeft = findFunc(L"IsOpenLeft");
+        co.fnIsOpenRight = findFunc(L"IsOpenRight");
+        co.fnIsOpening = findFunc(L"IsOpening");
+        co.fnIsOpeningLeft = findFunc(L"IsOpeningLeft");
+        co.fnIsOpeningRight = findFunc(L"IsOpeningRight");
+        co.fnIsClosing = findFunc(L"IsClosing");
+        co.fnIsClosed = findFunc(L"IsClosed");
+        co.fnIsLocked = findFunc(L"IsLocked");
+        co.fnIsWedged = findFunc(L"IsWedged");
         // Verified across Vanilla 1.1 / TSS 1.0 / SAS Mod vs FR&BFHLR / SEF_FR / SEF-FRTE:
         // FR-family mods add RemoveDoorFromFrame() and allow interacting with broken hinged doors (CanInteract ignores IsBroken);
         // Vanilla / TSS / SAS Mod permanently lock broken doors open (CanInteract returns !IsBroken() && !IsWedged()).
-        co.brokenDoorInteractive = (FindUFunctionInClass(cls, L"RemoveDoorFromFrame") != nullptr);
+        co.brokenDoorInteractive = (findFunc(L"RemoveDoorFromFrame") != nullptr);
     }
     if (co.isBoobyTrap || co.isBomb || co.isReactiveWorldObj) {
-        FindPropertyInClass(cls, L"bActive", co.offTrapActive, &co.maskTrapActive);
-        FindPropertyInClass(cls, L"BoobyTrapDoor", co.offTrapDoor);
-        FindPropertyInClass(cls, L"SpawnedFrom", co.offTrapSpawnedFrom);
-        FindPropertyInClass(cls, L"AttachSocket", co.offTrapAttachSocket);
-        if (!FindPropertyInClass(cls, L"QualifyTime", co.offTrapQualifyTime)) {
-            FindPropertyInClass(cls, L"TimeToQualify", co.offTrapQualifyTime);
+        findProp(L"bActive", co.offTrapActive, &co.maskTrapActive);
+        findProp(L"BoobyTrapDoor", co.offTrapDoor);
+        findProp(L"SpawnedFrom", co.offTrapSpawnedFrom);
+        findProp(L"AttachSocket", co.offTrapAttachSocket);
+        if (!findProp(L"QualifyTime", co.offTrapQualifyTime)) {
+            findProp(L"TimeToQualify", co.offTrapQualifyTime);
         }
-        FindPropertyInClass(cls, L"C2DisablesThis", co.offTrapC2Disables, &co.maskTrapC2Disables);
-        FindPropertyInClass(cls, L"TriggeredHandlers", co.offTriggeredHandlers);
-        FindPropertyInClass(cls, L"DamagedHandlers", co.offDamagedHandlers);
-        FindPropertyInClass(cls, L"GrenadeDetonatedHandlers", co.offGrenadeHandlers);
-        FindPropertyInClass(cls, L"UsedHandlers", co.offUsedHandlers);
-        FindPropertyInClass(cls, L"TimerExpiredHandlers", co.offTimerHandlers);
-        FindPropertyInClass(cls, L"BumpedHandlers", co.offBumpedHandlers);
-        FindPropertyInClass(cls, L"IsConseptuallyBroken", co.offRwoBroken, &co.maskRwoBroken);
+        findProp(L"C2DisablesThis", co.offTrapC2Disables, &co.maskTrapC2Disables);
+        findProp(L"TriggeredHandlers", co.offTriggeredHandlers);
+        findProp(L"DamagedHandlers", co.offDamagedHandlers);
+        findProp(L"GrenadeDetonatedHandlers", co.offGrenadeHandlers);
+        findProp(L"UsedHandlers", co.offUsedHandlers);
+        findProp(L"TimerExpiredHandlers", co.offTimerHandlers);
+        findProp(L"BumpedHandlers", co.offBumpedHandlers);
+        findProp(L"IsConseptuallyBroken", co.offRwoBroken, &co.maskRwoBroken);
     }
-    if (ClassInheritsNameI(cls, L"Handler")) {
-        FindPropertyInClass(cls, L"Reactions", co.offHandlerReactions);
+    if (inherits(L"Handler")) {
+        findProp(L"Reactions", co.offHandlerReactions);
     }
     if (co.isReactionDmgRad) {
-        FindPropertyInClass(cls, L"Radius", co.offReactionRadius);
-        FindPropertyInClass(cls, L"DamagePerInterval", co.offReactionDmg);
-        FindPropertyInClass(cls, L"DropOffMode", co.offReactionDropOff);
-        FindPropertyInClass(cls, L"IntervalTime", co.offReactionIntervalTime);
-        FindPropertyInClass(cls, L"Intervals", co.offReactionIntervals);
-        FindPropertyInClass(cls, L"LastExecuteTime", co.offReactionLastExec);
-        FindPropertyInClass(cls, L"DeltCount", co.offReactionDeltCount);
-        FindPropertyInClass(cls, L"DamageInstigator", co.offReactionInstigator);
-        FindPropertyInClass(cls, L"DamageSource", co.offReactionSource);
-        FindPropertyInClass(cls, L"DamageAlternateOrigin", co.offReactionAltOrigin);
+        findProp(L"Radius", co.offReactionRadius);
+        findProp(L"DamagePerInterval", co.offReactionDmg);
+        findProp(L"DropOffMode", co.offReactionDropOff);
+        findProp(L"IntervalTime", co.offReactionIntervalTime);
+        findProp(L"Intervals", co.offReactionIntervals);
+        findProp(L"LastExecuteTime", co.offReactionLastExec);
+        findProp(L"DeltCount", co.offReactionDeltCount);
+        findProp(L"DamageInstigator", co.offReactionInstigator);
+        findProp(L"DamageSource", co.offReactionSource);
+        findProp(L"DamageAlternateOrigin", co.offReactionAltOrigin);
     }
     if (co.isTriggerVolume) {
-        FindPropertyInClass(cls, L"Disabled", co.offTvDisabled, &co.maskTvDisabled);
-        FindPropertyInClass(cls, L"AlreadyTriggeredEntered", co.offTvAlreadyEntered, &co.maskTvAlreadyEntered);
+        findProp(L"Disabled", co.offTvDisabled, &co.maskTvDisabled);
+        findProp(L"AlreadyTriggeredEntered", co.offTvAlreadyEntered, &co.maskTvAlreadyEntered);
     }
     if (co.isScript) {
-        FindPropertyInClass(cls, L"Enabled", co.offScriptEnabled, &co.maskScriptEnabled);
-        FindPropertyInClass(cls, L"MessageClass", co.offScriptMsgClass);
-        FindPropertyInClass(cls, L"Actions", co.offScriptActions);
+        findProp(L"Enabled", co.offScriptEnabled, &co.maskScriptEnabled);
+        findProp(L"MessageClass", co.offScriptMsgClass);
+        findProp(L"Actions", co.offScriptActions);
     }
     if (co.isActionMoveDoor) {
-        FindPropertyInClass(cls, L"DoorLabel", co.offActDoorLabel);
+        findProp(L"DoorLabel", co.offActDoorLabel);
     }
     if (co.isActionSetProp) {
-        FindPropertyInClass(cls, L"Object", co.offActSetObj);
-        FindPropertyInClass(cls, L"Property", co.offActSetProp);
-        FindPropertyInClass(cls, L"NewValue", co.offActSetVal);
+        findProp(L"Object", co.offActSetObj);
+        findProp(L"Property", co.offActSetProp);
+        findProp(L"NewValue", co.offActSetVal);
     }
-    if (ClassInheritsNameI(cls, L"BoobyTrapSpawner")) {
-        FindPropertyInClass(cls, L"DoorTag", co.offSpawnerDoorTag);
+    if (inherits(L"BoobyTrapSpawner")) {
+        findProp(L"DoorTag", co.offSpawnerDoorTag);
     }
     if (co.isBriefcase) {
-        FindPropertyInClass(cls, L"Holder", co.offItemHolder);
+        findProp(L"Holder", co.offItemHolder);
     }
     if (co.isWorldEvidence || co.isWieldEvidence) {
-        FindPropertyInClass(cls, L"Secured", co.offEvSecured, &co.maskEvSecured);
+        findProp(L"Secured", co.offEvSecured, &co.maskEvSecured);
         if (co.isWieldEvidence) {
-            FindPropertyInClass(cls, L"Destroyed", co.offEvDestroyed, &co.maskEvDestroyed);
+            findProp(L"Destroyed", co.offEvDestroyed, &co.maskEvDestroyed);
         }
-        co.fnCanBeUsedNow = FindUFunctionInClass(cls, L"CanBeUsedNow");
+        co.fnCanBeUsedNow = findFunc(L"CanBeUsedNow");
     }
     if (co.isEquipModel) {
-        FindPropertyInClass(cls, L"bIsDropped", co.offIsDropped, &co.maskIsDropped);
-        FindPropertyInClass(cls, L"AtRestLocation", co.offAtRestLoc);
-        FindPropertyInClass(cls, L"bNotifiedOfWeaponAtRest", co.offAtRestNotified, &co.maskAtRestNotified);
-        FindPropertyInClass(cls, L"HandheldEquipment", co.offHandheldEquip);
-        co.fnCanBeUsedNow = FindUFunctionInClass(cls, L"CanBeUsedNow");
+        findProp(L"bIsDropped", co.offIsDropped, &co.maskIsDropped);
+        findProp(L"AtRestLocation", co.offAtRestLoc);
+        findProp(L"bNotifiedOfWeaponAtRest", co.offAtRestNotified, &co.maskAtRestNotified);
+        findProp(L"HandheldEquipment", co.offHandheldEquip);
+        co.fnCanBeUsedNow = findFunc(L"CanBeUsedNow");
     }
 
     auto res = g_clsCache.emplace(cls, std::move(co));
@@ -2030,6 +2347,7 @@ struct DoorSnapshot {
     float trapRadius = 0.0f;
     float trapQualifySec = 0.0f;
     AActor* trapPtr = nullptr;
+    int32_t trapNameIdx = -1;
     std::vector<DoorLeafModel> models;
     AActor* actorPtr = nullptr;
 };
@@ -2141,6 +2459,8 @@ struct EvidenceSnapshot {
     std::vector<EvSample> rawPath;
     std::string ownerUnitId;
     AActor* actorPtr = nullptr;
+    UClass* actorClass = nullptr;
+    int32_t actorNameIdx = -1;
 };
 
 struct LoadoutInfo {
@@ -2197,6 +2517,8 @@ struct UnitLastSample {
     std::string inv;
     std::string lastEmittedInv;
     void* lastWeaponPtr = nullptr;
+    UClass* lastWeaponClass = nullptr;
+    int32_t lastWeaponNameIdx = -1;
     float lastNextFireTime = -1.0f;
     int32_t lastAmmoRounds = -1;
     int32_t lastSampleMs = -999999;
@@ -2206,7 +2528,11 @@ struct UnitLastSample {
     // Live QualifiedUseEquipment interaction progress tracking (Toolkit / C2 / Wedge / Cuffs / Bomb / Trap / Heal)
     bool qualifyActive = false;
     void* qualifyEquipPtr = nullptr;
+    UClass* qualifyEquipClass = nullptr;
+    int32_t qualifyEquipNameIdx = -1;
     void* qualifyLastSeenPtr = nullptr;
+    UClass* qualifyLastSeenClass = nullptr;
+    int32_t qualifyLastSeenNameIdx = -1;
     float qualifyLastSeenUbt = -1.0f;
     float qualifyBeginSec = -1.0f;
     float qualifyCompletedUbt = -1.0f;
@@ -2262,6 +2588,11 @@ struct UnitLastSample {
     float lastTasedTimeSec = -1.0f;
     float lastGasTimeSec = -1.0f;
     float lastPepperTimeSec = -1.0f;
+    // Remember last resolved non-lethal subtype for each LastTime* so Tyrion StunnedAction preemption-restarts
+    // (same LastTime* resuming after a cuffing/kneeling gap) preserve the exact icon without emitting phantom hit events.
+    uint8_t lastImpactStingKind = 0;
+    bool lastImpactTasedIsMelee = false;
+    bool lastImpactGasIsPepperBall = false;
     int32_t stunStartMs = -999999;
     std::string lastStingActor;
     std::string lastStingWeapon;
@@ -2300,6 +2631,7 @@ struct AmmoImpactSample {
     int64_t qpc = 0;
     int32_t tMs = 0;
     void* wepPtr = nullptr;
+    int32_t wepNameIdx = -1;
     float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 
@@ -2960,6 +3292,7 @@ struct ActiveSession {
     AActor* lastLevelInfo = nullptr; // Cached LevelInfo* for fast bLevelChange safety guard in ProcessEvent / FarMoveActor
     int32_t lastLevelChangeOff = -1;
     uint32_t lastLevelChangeMask = 0;
+    bool levelUnloaded = false; // Latched true across entire map-teardown window once LevelInfo unmaps or bLevelChange fires
     ULevel* entryLevel = nullptr; // Persistent UE2 GEntry level (ticks every frame alongside GLevel in Swat4.exe / Swat4X.exe!)
     ULevel* endedStandaloneLevel = nullptr; // Prevent post-debrief bogus round on same SP ULevel* after MissionEnded
     UObject* endedStandaloneGame = nullptr; // Guard against UE2 ULevel* heap reuse on same-map Restart Mission!
@@ -3019,13 +3352,21 @@ struct ActiveSession {
     std::unordered_map<std::string, int32_t> lastFireEventMs;
     std::unordered_map<std::string, int32_t> lastTaserFireMs;
     std::unordered_map<std::string, int32_t> lastShoutMs;
-    std::unordered_map<UObject*, std::unordered_set<AActor*>> procSeenVictims;
+    std::unordered_map<UObject*, std::unordered_set<uint64_t>> procSeenVictims;
     std::unordered_map<UObject*, int32_t> procPrevInfCount;
     std::unordered_map<UObject*, bool> procPrevFlag;
     std::vector<RecentMeleeSwing> recentMelees;
     std::unordered_map<std::string, std::vector<AmmoImpactSample>> ammoImpacts;
     std::unordered_map<std::string, int32_t> lastC2DisarmMsByDoor;
     std::unordered_map<std::string, std::string> lastC2DisarmActorByDoor;
+    struct DoorActionRecord {
+        int32_t tMs = -1;
+        std::string actorId;
+    };
+    std::unordered_map<std::string, DoorActionRecord> lastWedgePlaceByDoor;
+    std::unordered_map<std::string, DoorActionRecord> lastWedgeRemoveByDoor;
+    std::unordered_map<std::string, DoorActionRecord> lastLockpickByDoor;
+    std::unordered_map<std::string, DoorActionRecord> lastC2PlantByDoor;
     struct PendingDoorBreach {
         int32_t tMs = -999999;
         std::string actorId;
@@ -3046,6 +3387,7 @@ struct ActiveSession {
     struct PepperBallState {
         int32_t firstSeenMs = 0;
         int32_t hitMs = -1;
+        int32_t actorNameIdx = -1;
         float lastX = 0.0f, lastY = 0.0f, lastZ = 0.0f;
         std::string actorId;
         bool hasFlightPos = false;
@@ -3057,7 +3399,7 @@ struct ActiveSession {
     std::unordered_map<AActor*, size_t> evidenceByPtr;
     std::unordered_map<AActor*, size_t> poiByPtr;
     std::unordered_set<std::string> reportedUnits;
-    std::unordered_set<AActor*> evacuatedPawns; // FRTE2 FRTEEMTRecord terminal evacuated Pawn pointers
+    std::unordered_set<uint64_t> evacuatedPawns; // FRTE2 FRTEEMTRecord terminal evacuated Pawn (ptr, Name.Index) keys
     struct ItemDeltaSample {
         int32_t tMs = 0;
         std::string unitId;
@@ -3239,8 +3581,7 @@ static void BeginNewRound(ULevel* level, AActor* levelInfo, const std::string& m
     // Drop UClass* / UFunction* caches across round/map boundaries so UE2 CollectGarbage()
     // never leaves stale pointers behind across multi-round Career/Server reloads!
     ++g_roundCacheEpoch;
-    g_clsCache.clear();
-    g_clsCacheEpoch = g_roundCacheEpoch;
+    ClearAllReflectionCaches();
 
     g_sess.level = level;
     g_sess.mapName = mapName;
@@ -3288,6 +3629,10 @@ static void BeginNewRound(ULevel* level, AActor* levelInfo, const std::string& m
     g_sess.ammoImpacts.clear();
     g_sess.lastC2DisarmMsByDoor.clear();
     g_sess.lastC2DisarmActorByDoor.clear();
+    g_sess.lastWedgePlaceByDoor.clear();
+    g_sess.lastWedgeRemoveByDoor.clear();
+    g_sess.lastLockpickByDoor.clear();
+    g_sess.lastC2PlantByDoor.clear();
     g_sess.pendingDoorBreach.clear();
     g_sess.doorByPtr.clear();
     g_sess.liveDoors.clear();
@@ -3786,6 +4131,7 @@ static void ReadDoorState(AActor* a, const ClassOffsets& co, DoorSnapshot& d) {
                     : true;
                 if (tActive && !doorTripped) doorTrapped = true;
                 d.trapPtr = trapPtr;
+                d.trapNameIdx = ReadInt32(trapPtr, 0x20);
                 d.trapKind = ClassifyBoobyTrapKind(tco.className);
                 d.trapRadius = ReadRwoDamageRadius(trapPtr, tco);
                 if (d.trapKind == "flash" && d.trapRadius < 40.0f) d.trapRadius = 500.0f;
@@ -3800,8 +4146,11 @@ static void ReadDoorState(AActor* a, const ClassOffsets& co, DoorSnapshot& d) {
     d.interactive = !empty && !broken;
 }
 
-static std::string ReadWeaponAmmoString(UObject* wepObj, int32_t* outTotalRounds = nullptr) {
+static std::string ReadWeaponAmmoString(UObject* wepObj, int32_t* outTotalRounds = nullptr,
+                                        int32_t* outInMagRounds = nullptr, bool* outHasInMag = nullptr) {
     if (outTotalRounds) *outTotalRounds = -1;
+    if (outInMagRounds) *outInMagRounds = -1;
+    if (outHasInMag) *outHasInMag = false;
     if (!IsValidPtr(wepObj) || !g_fnGetClass) return {};
     const auto& wco = GetClassOffsets(g_fnGetClass(wepObj));
     if (wco.offWepAmmo < 0) return {};
@@ -3813,7 +4162,11 @@ static std::string ReadWeaponAmmoString(UObject* wepObj, int32_t* outTotalRounds
     int32_t inMag = -1;
     if (aco.fnRoundsRemaining) {
         int32_t rr = -1;
-        if (CallIntUFunc(ammoObj, aco.fnRoundsRemaining, rr)) inMag = rr;
+        if (CallIntUFunc(ammoObj, aco.fnRoundsRemaining, rr)) {
+            inMag = rr;
+            if (outInMagRounds) *outInMagRounds = rr;
+            if (outHasInMag) *outHasInMag = true;
+        }
     }
 
     char buf[64] = {};
@@ -4825,6 +5178,9 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                 if (IsPawnBindingStale(a, cls, co, um, &rid)) {
                     // UE2 recycled a freed Pawn's heap address for a brand-new / different-team Pawn!
                     // NEVER mutate the previous UnitMeta; detach stale pointer and route to the true player below!
+                    um.actorPtr = nullptr;
+                    um.actorClass = nullptr;
+                    um.actorNameIdx = -1;
                     g_sess.unitByPtr.erase(it);
                 } else {
                     if (rid.isVip && !um.vip) um.vip = true;
@@ -4886,6 +5242,9 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                 }
             } else {
                 if (IsPawnBindingStale(a, cls, co, um, nullptr)) {
+                    um.actorPtr = nullptr;
+                    um.actorClass = nullptr;
+                    um.actorNameIdx = -1;
                     g_sess.unitByPtr.erase(it);
                 } else {
                     if (co.isSwatOfficer) {
@@ -4969,10 +5328,20 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                 uls.tacticalCountsReady = false;
                 uls.tacticalCounts.clear();
                 uls.lastWeaponPtr = nullptr;
+                uls.lastWeaponClass = nullptr;
+                uls.lastWeaponNameIdx = -1;
                 uls.lastNextFireTime = -1.0f;
                 uls.lastAmmoRounds = -1;
+                uls.lastMeleeStatus = 0;
+                uls.sniperReloadingPrev = false;
                 uls.qualifyActive = false;
                 uls.qualifyEquipPtr = nullptr;
+                uls.qualifyEquipClass = nullptr;
+                uls.qualifyEquipNameIdx = -1;
+                uls.qualifyLastSeenPtr = nullptr;
+                uls.qualifyLastSeenClass = nullptr;
+                uls.qualifyLastSeenNameIdx = -1;
+                uls.qualifyLastSeenUbt = -1.0f;
                 uls.qualifyStartEventIdx = static_cast<size_t>(-1);
                 uls.throwWindupActive = false;
                 uls.throwWindupReleased = false;
@@ -5578,9 +5947,11 @@ static bool TryBuildBulletPathFromAmmoImpacts(ULevel* level, const std::string& 
     const int64_t nowQpc = QpcNow();
     // Pick the newest impact cluster belonging to this weapon within the last 90 ms (160 ms for SniperViewport)
     const int64_t maxAgeUs = isSniper ? 160000 : 90000;
+    const int32_t curWepNameIdx = IsValidPtr(wepPtr) ? ReadInt32(wepPtr, 0x20) : -1;
     int64_t latestQpc = -1;
     for (auto rit = buf.rbegin(); rit != buf.rend(); ++rit) {
-        if (wepPtr && rit->wepPtr && rit->wepPtr != wepPtr) continue;
+        if (wepPtr && rit->wepPtr &&
+            (rit->wepPtr != wepPtr || (curWepNameIdx >= 0 && rit->wepNameIdx >= 0 && rit->wepNameIdx != curWepNameIdx))) continue;
         if (QpcUs(nowQpc - rit->qpc) > maxAgeUs) break;
         latestQpc = rit->qpc;
         break;
@@ -5594,7 +5965,8 @@ static bool TryBuildBulletPathFromAmmoImpacts(ULevel* level, const std::string& 
     std::vector<FVector> pts;
     pts.reserve(16);
     for (const auto& s : buf) {
-        if (wepPtr && s.wepPtr && s.wepPtr != wepPtr) continue;
+        if (wepPtr && s.wepPtr &&
+            (s.wepPtr != wepPtr || (curWepNameIdx >= 0 && s.wepNameIdx >= 0 && s.wepNameIdx != curWepNameIdx))) continue;
         const int64_t dt = latestQpc - s.qpc;
         if (dt < 0 || QpcUs(dt) > 3500) continue;
         if (!pts.empty()) {
@@ -5830,8 +6202,6 @@ static void ResolveBlastZEndpoints(ULevel* level, AActor* ignoreActor, const FVe
     outEndZ = std::min(wantEndZ, ceilCap);
 }
 
-static bool IsHitActorModelOfDoor(AActor* hitActor, AActor* doorActor);
-
 // Exact 3D floor-plane LOS refinement for instant blasts (Flashbang, Stinger, Frag, GL_Frag, C2, RWO GasCan/Traps).
 // Handles BOTH failure modes of a single straight 800-UU sloped ray:
 //   1. Inward shadow check [0, baseDist]: catches elevated furniture legs (nightstands) & elevated props (GasCan on box)
@@ -5840,7 +6210,7 @@ static bool IsHitActorModelOfDoor(AActor* hitActor, AActor* doorActor);
 //      (e.g. MP-Getts low desk at d=234 UU) or a raised doorway floor step (e.g. MP-Getts D11 -144 -> -112 step),
 //      closer/standing Pawns BEYOND that hit have a STEEPER clear FastTrace(0x0286) to localFloorZ + 66!
 //      Full-height walls, tall cover, and closed doors fail the first probe immediately (1-2 traces) and stay blocked.
-static float RefineFloorPlaneBlastRay(ULevel* level, AActor* ignoreActor, AActor* skipDoorActor,
+static float RefineFloorPlaneBlastRay(ULevel* level, AActor* ignoreActor,
                                       const FVector& start, float dirX, float dirY, float targetZ,
                                       float baseDist, float maxRad, float sphereRad, float refFloorZ,
                                       float ceilCap, bool checkReverse, bool allowOutwardRecovery) {
@@ -5848,36 +6218,10 @@ static float RefineFloorPlaneBlastRay(ULevel* level, AActor* ignoreActor, AActor
     const FVector zeroExt{0.0f, 0.0f, 0.0f};
 
     auto segmentClear = [&](const FVector& from, const FVector& to) -> bool {
-        if (!skipDoorActor) {
-            FCheckResult h{};
-            h.Time = 1.0f;
-            // Pure boolean LOS check: TRACE_StopAtFirstHit (0x0286) is exact and fast when hit.Time is not used.
-            return g_fnSingleLineCheck(level, &h, ignoreActor, &to, &from, kTraceFlagsFastTrace, zeroExt) != 0;
-        }
-        FVector cur = from;
-        AActor* curIgn = ignoreActor;
-        const float dx = to.X - from.X, dy = to.Y - from.Y, dz = to.Z - from.Z;
-        const float totalLen = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (totalLen < 1.0f) return true;
-        float accum = 0.0f;
-        for (int hop = 0; hop < 3 && accum < totalLen - 1.0f; ++hop) {
-            const float rem = totalLen - accum;
-            FCheckResult h{};
-            h.Time = 1.0f;
-            if (g_fnSingleLineCheck(level, &h, curIgn, &to, &cur, kTraceFlagsVisibleWorld, zeroExt) != 0 || h.Time >= 1.0f) {
-                return true;
-            }
-            if (hop < 2 && IsHitActorModelOfDoor(h.Actor, skipDoorActor)) {
-                accum += std::max(0.0f, h.Time * rem) + 16.0f;
-                if (accum >= totalLen) return true;
-                const float frac = accum / totalLen;
-                cur = {from.X + dx * frac, from.Y + dy * frac, from.Z + dz * frac};
-                curIgn = h.Actor;
-                continue;
-            }
-            return false;
-        }
-        return false;
+        FCheckResult h{};
+        h.Time = 1.0f;
+        // Pure boolean LOS check: TRACE_StopAtFirstHit (0x0286) is exact and fast when hit.Time is not used.
+        return g_fnSingleLineCheck(level, &h, ignoreActor, &to, &from, kTraceFlagsFastTrace, zeroExt) != 0;
     };
 
     auto canReachAtZ = [&](float d, float zVal) -> bool {
@@ -6063,7 +6407,7 @@ static std::vector<int32_t> ComputeBlastOcclusionPoly(ULevel* level, AActor* ign
                     dist = hit.Time * traceRad;
                 }
                 if (anchorToFloorPawnZ && !ignoreDoors && !bspOnly) {
-                    dist = RefineFloorPlaneBlastRay(level, ignoreActor, nullptr, start, dirX, dirY, eZ,
+                    dist = RefineFloorPlaneBlastRay(level, ignoreActor, start, dirX, dirY, eZ,
                                                     dist, traceRad, maxRad, resolvedFloorZ, ceilZ, false, true);
                 }
             } else {
@@ -6218,30 +6562,17 @@ static bool QueryPointRegion(ULevel* level, AActor* levelInfo, const FVector& pt
     return true;
 }
 
-static bool IsHitActorModelOfDoor(AActor* hitActor, AActor* doorActor) {
-    if (!IsValidPtr(hitActor) || !IsValidPtr(doorActor)) return false;
-    if (hitActor == doorActor) return true;
-    if (!g_fnGetClass) return false;
-    UClass* dcls = g_fnGetClass(reinterpret_cast<const UObject*>(doorActor));
-    if (!IsValidPtr(dcls)) return false;
-    const auto& dco = GetClassOffsets(dcls);
-    if (!dco.isDoor) return false;
-    if (dco.offDoorModel >= 0 && ReadPtr(doorActor, dco.offDoorModel) == hitActor) return true;
-    if (dco.offLeftModel >= 0 && ReadPtr(doorActor, dco.offLeftModel) == hitActor) return true;
-    if (dco.offRightModel >= 0 && ReadPtr(doorActor, dco.offRightModel) == hitActor) return true;
-    return false;
-}
-
 // Engine-faithful RWOSupport.u::Reaction_DamageRadius::DealDamage() blast polygon!
 // - Vanilla / TSS / FR&BFHLR / SEF_FR / SAS Mod:
 //     VisibleCollidingActors + FastTrace(0x0286) -> solid walls AND closed doors (DoorModel.bWorldGeometry=true) block blasts!
 // - SEF-FRTE / FRTE2 (g_rwoUsesSameZone == true):
 //     RadiusActors + (Current.Region.ZoneNumber == DamageSource.Region.ZoneNumber || FastTrace(0x0286)) ->
-//     * Closed doors separating DIFFERENT BSP Zones (ZonePortal) strictly block the blast!
-//     * Open doors let FastTrace(0x0286) pass into the adjacent room until hitting far walls/obstacles!
+//     * Closed doors separating DIFFERENT BSP Zones (ZonePortal) strictly block the blast — INCLUDING frame-0
+//       OnTriggeredByDoor instant detonations (e.g. BoobyTrap_Door_Frag), where DoorModel is still at 0 deg closed
+//       when Reaction_DamageRadius::DealDamage() executes synchronously!
+//     * Already-open doors let FastTrace(0x0286) pass naturally into the adjacent room until hitting far walls/obstacles!
 //     * Same-Zone furniture or doorways without a ZonePortal are bypassed via the engine's SameZone rule!
-// - skipDoorActor: when a door-mounted trap detonates because its own door just opened, ignore that opening door's DoorModel.
-static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* originActor, AActor* skipDoorActor,
+static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* originActor,
                                                          const FVector& pos, float maxRad,
                                                          float startZOff, float endZOff,
                                                          bool forceSameZone = false,
@@ -6311,31 +6642,15 @@ static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* 
         // 1. Exact Engine.dll VisibleCollidingActors (0x0086, nearest hit across BOTH BSP and StaticMeshes/Movers)
         //    followed by 3D floor-plane LOS + low-cover/raised-step recovery!
         float fastDist = traceRad;
-        FVector curStart = start;
-        AActor* curIgnore = originActor;
-        float accum = 0.0f;
-        for (int hop = 0; hop < 3 && accum < traceRad - 2.0f; ++hop) {
-            const float rem = traceRad - accum;
+        {
             FCheckResult hit{};
             hit.Time = 1.0f;
-            const int32_t clear = g_fnSingleLineCheck(level, &hit, curIgnore, &finalEnd, &curStart, kTraceFlagsVisibleWorld, zeroExt);
-            if (clear != 0 || hit.Time >= 1.0f) {
-                fastDist = traceRad;
-                break;
+            const int32_t clear = g_fnSingleLineCheck(level, &hit, originActor, &finalEnd, &start, kTraceFlagsVisibleWorld, zeroExt);
+            if (clear == 0 && hit.Time < 1.0f) {
+                fastDist = std::min(traceRad, std::max(0.0f, hit.Time * traceRad));
             }
-            const float seg = std::max(0.0f, hit.Time * rem);
-            if (skipDoorActor && hop < 2 && IsHitActorModelOfDoor(hit.Actor, skipDoorActor)) {
-                accum += seg + 16.0f;
-                if (accum >= traceRad) { fastDist = traceRad; break; }
-                const float frac = accum / traceRad;
-                curStart = {start.X + dirX * accum, start.Y + dirY * accum, safeStartZ + (safeEndZ - safeStartZ) * frac};
-                curIgnore = hit.Actor;
-                continue;
-            }
-            fastDist = std::min(traceRad, accum + seg);
-            break;
         }
-        fastDist = RefineFloorPlaneBlastRay(level, originActor, skipDoorActor, start, dirX, dirY, safeEndZ,
+        fastDist = RefineFloorPlaneBlastRay(level, originActor, start, dirX, dirY, safeEndZ,
                                             fastDist, traceRad, maxRad, resolvedFloorZ, ceilZ, !forceSameZone, true);
 
         float dist = fastDist;
@@ -6410,7 +6725,7 @@ static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* 
         for (const auto& dkv : g_sess.liveDoors) {
             const DoorSnapshot& dr = dkv.second;
             if (dr.open || dr.detached || !dr.interactive) continue;
-            if (dr.actorPtr == originActor || dr.actorPtr == skipDoorActor) continue;
+            if (dr.actorPtr == originActor) continue;
             if (dr.z < doorZMin || dr.z > doorZMax) continue;
             const float hw = ((dr.w >= 40.0f && dr.w <= 180.0f) ? dr.w : (dr.dbl ? 120.0f : 78.0f)) * 0.5f;
             if (std::hypot(dr.x - pos.X, dr.y - pos.Y) > traceRad + hw + 16.0f) continue;
@@ -6739,6 +7054,8 @@ static bool DidTrapExplodeNow(const TrapSnapshot& tr, bool doorTrippedProp, bool
     return false;
 }
 
+static bool IsSwatUnitById(const std::string& uid);
+
 static void PollLiveDoorsFast(int32_t tMs) {
     if (!g_sess.arch || !g_sess.clockAnchored || !g_sess.initialSnapshotDone) return;
     for (auto& kv : g_sess.liveDoors) {
@@ -6828,6 +7145,18 @@ static void PollLiveDoorsFast(int32_t tMs) {
             }
         }
 
+        auto isDoorTrapPtrLive = [&](const DoorSnapshot& ds, const ClassOffsets** outTco = nullptr) -> bool {
+            if (!IsValidPtr(ds.trapPtr) || !g_fnGetClass || !IsReadableRange(ds.trapPtr, 0x28)) return false;
+            const int32_t tNameIdx = ReadInt32(ds.trapPtr, 0x20);
+            if (ds.trapNameIdx >= 0 && tNameIdx >= 0 && tNameIdx != ds.trapNameIdx) return false;
+            UClass* tcls = g_fnGetClass(reinterpret_cast<const UObject*>(ds.trapPtr));
+            if (!IsValidPtr(tcls)) return false;
+            const auto& tco = GetClassOffsets(tcls);
+            if (!tco.isBoobyTrap || !IsActorLive(ds.trapPtr, tco)) return false;
+            if (outTco) *outTco = &tco;
+            return true;
+        };
+
         if (prev.trapped || prev.trapPtr) {
             if (!prev.trapId.empty()) {
                 auto ltitSync = g_sess.liveTraps.find(prev.trapId);
@@ -6840,19 +7169,14 @@ static void PollLiveDoorsFast(int32_t tMs) {
             }
             if (dco.offDoorIsBoobyTrapped >= 0 && dco.maskDoorIsBoobyTrapped) {
                 curTrapped = ReadBoolProp(prev.actorPtr, dco.offDoorIsBoobyTrapped, dco.maskDoorIsBoobyTrapped) && !curTrapTripped;
-                if (curTrapped && IsValidPtr(prev.trapPtr) && g_fnGetClass) {
-                    UClass* tcls = g_fnGetClass(reinterpret_cast<const UObject*>(prev.trapPtr));
-                    if (!IsValidPtr(tcls) || !IsActorLive(prev.trapPtr, GetClassOffsets(tcls))) {
-                        curTrapped = false;
-                    }
+                if (curTrapped && IsValidPtr(prev.trapPtr) && !isDoorTrapPtrLive(prev)) {
+                    curTrapped = false;
                 }
-            } else if (IsValidPtr(prev.trapPtr) && g_fnGetClass) {
-                UClass* tcls = g_fnGetClass(reinterpret_cast<const UObject*>(prev.trapPtr));
-                if (IsValidPtr(tcls)) {
-                    const auto& tco = GetClassOffsets(tcls);
-                    const bool alive = IsActorLive(prev.trapPtr, tco);
-                    const bool act = alive && (tco.offTrapActive >= 0 && tco.maskTrapActive
-                        ? ReadBoolProp(prev.trapPtr, tco.offTrapActive, tco.maskTrapActive) : true);
+            } else if (IsValidPtr(prev.trapPtr)) {
+                const ClassOffsets* tcoPtr = nullptr;
+                if (isDoorTrapPtrLive(prev, &tcoPtr) && tcoPtr) {
+                    const bool act = (tcoPtr->offTrapActive >= 0 && tcoPtr->maskTrapActive
+                        ? ReadBoolProp(prev.trapPtr, tcoPtr->offTrapActive, tcoPtr->maskTrapActive) : true);
                     curTrapped = act && !curTrapTripped;
                 } else {
                     curTrapped = false;
@@ -6952,12 +7276,13 @@ static void PollLiveDoorsFast(int32_t tMs) {
 
         auto pushDoorEv = [&](const char* type, int32_t odir, const std::string& gadget = {},
                               const std::string& actorOverride = {}, const std::string& text = {},
-                              bool attachC2Blast = false, float openAngDeg = 0.0f) {
+                              bool attachC2Blast = false, float openAngDeg = 0.0f,
+                              bool allowInteractorFallback = true) {
             ReplayEvent ev{};
             ev.tMs = tMs;
             ev.type = type;
             ev.doorId = prev.id;
-            ev.actorId = actorOverride.empty() ? interactorId : actorOverride;
+            ev.actorId = !actorOverride.empty() ? actorOverride : (allowInteractorFallback ? interactorId : std::string{});
             ev.gadget = gadget;
             ev.text = text;
             ev.x = prev.x; ev.y = prev.y; ev.z = prev.z;
@@ -7104,16 +7429,94 @@ static void PollLiveDoorsFast(int32_t tMs) {
             }
         }
 
-        if (!prev.locked && curLocked) pushDoorEv("door_lock", 0);
-        else if (prev.locked && !curLocked && !emittedBreachThisTick) pushDoorEv("door_unlock", 0);
-        if (!prev.wedged && curWedged) { pushDoorEv("door_wedge", 0); g_sess.forceInvRefresh = true; }
-        else if (prev.wedged && !curWedged) { pushDoorEv("door_unwedge", 0); g_sess.forceInvRefresh = true; }
+        // Resolve the real actor for QualifiedUse door tools (Wedge place/remove, Toolkit lockpick, C2 plant).
+        // UE2 SwatDoor::LastInteractor is NOT updated by wedging/unwedging/lockpicking, so falling back blindly
+        // to LastInteractor falsely blames a suspect/hostage who opened or closed the door minutes earlier!
+        auto isLiveNearDoor = [&](const std::string& uid, float maxDistXY, bool requireToolCapable) -> bool {
+            if (uid.empty()) return false;
+            if (requireToolCapable && g_sess.arch && g_sess.arch->isCoop && !IsSwatUnitById(uid)) return false;
+            auto uit = g_sess.unitLast.find(uid);
+            if (uit == g_sess.unitLast.end() || !uit->second.hasSample) return false;
+            const auto& uls = uit->second;
+            if (!(uls.flags & 1u) || (uls.flags & (4u | 8u | (1u << 28u))) != 0) return false;
+            return (std::fabs(uls.z - prev.z) <= 130.0f && std::hypot(uls.x - prev.x, uls.y - prev.y) <= maxDistXY);
+        };
+        auto resolveDoorToolActor = [&](const std::unordered_map<std::string, ActiveSession::DoorActionRecord>& recMap,
+                                        const char* qKind, const char* wepSub1, const char* wepSub2) -> std::string {
+            auto rit = recMap.find(prev.id);
+            if (rit != recMap.end() && (tMs - rit->second.tMs) >= -200 && (tMs - rit->second.tMs) <= 1500 &&
+                !rit->second.actorId.empty()) {
+                return rit->second.actorId;
+            }
+            for (const auto& ukv : g_sess.unitLast) {
+                const auto& uls = ukv.second;
+                if (!uls.hasSample || !(uls.flags & 1u) || (uls.flags & (4u | 8u | (1u << 28u))) != 0) continue;
+                if (uls.qualifyActive && uls.qualifyKind == qKind &&
+                    (uls.qualifyDoorId == prev.id ||
+                     (std::hypot(uls.x - prev.x, uls.y - prev.y) <= 165.0f && std::fabs(uls.z - prev.z) <= 130.0f))) {
+                    return ukv.first;
+                }
+            }
+            const auto& evs = g_sess.arch->events;
+            for (auto eit = evs.rbegin(); eit != evs.rend(); ++eit) {
+                if (tMs - eit->tMs > 1500) break;
+                if (eit->type == "action_end" && eit->gadget == qKind && eit->text != "interrupted" && !eit->actorId.empty()) {
+                    if (eit->doorId == prev.id ||
+                        (std::hypot(eit->x - prev.x, eit->y - prev.y) <= 165.0f && std::fabs(eit->z - prev.z) <= 130.0f)) {
+                        return eit->actorId;
+                    }
+                }
+            }
+            float bestD = 160.0f;
+            std::string bestId;
+            for (const auto& ukv : g_sess.unitLast) {
+                const auto& uls = ukv.second;
+                if (!uls.hasSample || !(uls.flags & 1u) || (uls.flags & (4u | 8u | (1u << 28u))) != 0) continue;
+                const bool matchWep = (wepSub1 && ContainsAsciiI(uls.weapon, wepSub1)) ||
+                                      (wepSub2 && ContainsAsciiI(uls.weapon, wepSub2));
+                if (!matchWep) continue;
+                if (std::fabs(uls.z - prev.z) > 130.0f) continue;
+                const float d2 = std::hypot(uls.x - prev.x, uls.y - prev.y);
+                if (d2 < bestD) { bestD = d2; bestId = ukv.first; }
+            }
+            return bestId;
+        };
+
+        if (!prev.locked && curLocked) {
+            const std::string lockActor = isLiveNearDoor(interactorId, 220.0f, false) ? interactorId : std::string{};
+            pushDoorEv("door_lock", 0, {}, lockActor, {}, false, 0.0f, false);
+        } else if (prev.locked && !curLocked && !emittedBreachThisTick) {
+            std::string unlockActor = resolveDoorToolActor(g_sess.lastLockpickByDoor, "lockpick", "Toolkit", nullptr);
+            if (unlockActor.empty()) {
+                if (!prev.open && curOpen) {
+                    // Door opened simultaneously from the inside (e.g. suspect/player unlocking & opening in one action)
+                    unlockActor = interactorId;
+                } else if (isLiveNearDoor(interactorId, 200.0f, false)) {
+                    unlockActor = interactorId;
+                }
+            }
+            pushDoorEv("door_unlock", 0, {}, unlockActor, {}, false, 0.0f, false);
+        }
+        if (!prev.wedged && curWedged) {
+            std::string wedgeActor = resolveDoorToolActor(g_sess.lastWedgePlaceByDoor, "wedge_place", "Wedge", nullptr);
+            if (wedgeActor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) wedgeActor = interactorId;
+            pushDoorEv("door_wedge", 0, {}, wedgeActor, {}, false, 0.0f, false);
+            g_sess.forceInvRefresh = true;
+        } else if (prev.wedged && !curWedged) {
+            std::string unwedgeActor = resolveDoorToolActor(g_sess.lastWedgeRemoveByDoor, "wedge_remove", "Toolkit", "Wedge");
+            if (unwedgeActor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) unwedgeActor = interactorId;
+            pushDoorEv("door_unwedge", 0, {}, unwedgeActor, {}, false, 0.0f, false);
+            g_sess.forceInvRefresh = true;
+        }
         if (!prev.hasC2 && curHasC2) {
+            std::string c2Actor = prev.c2PlanterId;
+            if (c2Actor.empty()) c2Actor = resolveDoorToolActor(g_sess.lastC2PlantByDoor, "c2_plant", "C2", nullptr);
+            if (c2Actor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) c2Actor = interactorId;
             ReplayEvent cev{};
             cev.tMs = tMs;
             cev.type = "door_c2_plant";
             cev.doorId = prev.id;
-            cev.actorId = prev.c2PlanterId.empty() ? interactorId : prev.c2PlanterId;
+            cev.actorId = c2Actor;
             cev.gadget = "c2";
             cev.x = prev.hasC2Loc ? prev.c2X : prev.x;
             cev.y = prev.hasC2Loc ? prev.c2Y : prev.y;
@@ -7172,7 +7575,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
                 }
             }
             if (wasDisarmed) {
-                pushDoorEv("door_c2_remove", 0, "c2", disarmerId, "", false);
+                pushDoorEv("door_c2_remove", 0, "c2", disarmerId, "", false, 0.0f, false);
             } else {
                 // 2nd/Nth C2 detonation on already-broken door -> emit full directional blast cone & clear C2 icon!
                 pushDoorEv("door_breach", curOpenDir, "c2", prev.c2PlanterId, "c2_reblast", true);
@@ -7202,24 +7605,35 @@ static void PollLiveDoorsFast(int32_t tMs) {
                         DisableLinkedZonesForTrap(tr.id, tMs);
                     }
                 }
-            } else if (!trapExploded && IsValidPtr(prev.trapPtr) && g_fnGetClass) {
-                UClass* tcls = g_fnGetClass(reinterpret_cast<const UObject*>(prev.trapPtr));
-                if (!IsValidPtr(tcls) || !IsActorLive(prev.trapPtr, GetClassOffsets(tcls))) {
-                    trapExploded = true;
-                }
+            } else if (!trapExploded && IsValidPtr(prev.trapPtr) && !isDoorTrapPtrLive(prev)) {
+                trapExploded = true;
             }
             if (!alreadyHandled) {
                 ReplayEvent tev{};
                 tev.tMs = tMs;
                 tev.doorId = prev.id;
                 tev.targetId = prev.trapId;
+                auto isNearDoorTrigger = [&](const std::string& uid) -> bool {
+                    if (uid.empty()) return false;
+                    auto uit = g_sess.unitLast.find(uid);
+                    if (uit == g_sess.unitLast.end() || !uit->second.hasSample) return false;
+                    const auto& uls = uit->second;
+                    // Reject arrested or EMT-evacuated stale LastInteractor; allow just-killed opener when doorJustOpened!
+                    if ((uls.flags & (4u | (1u << 28u))) != 0) return false;
+                    if (!doorJustOpened && (!(uls.flags & 1u) || (uls.flags & 8u) != 0)) return false;
+                    return (std::fabs(uls.z - prev.z) <= 130.0f && std::hypot(uls.x - prev.x, uls.y - prev.y) <= 260.0f);
+                };
                 tev.actorId = trapExploded
-                    ? (!blastInstigator.empty() ? blastInstigator : interactorId)
-                    : (!disarmerId.empty() ? disarmerId : interactorId);
+                    ? (!blastInstigator.empty() ? blastInstigator
+                       : (isNearDoorTrigger(interactorId) ? interactorId : std::string{}))
+                    : (!disarmerId.empty() ? disarmerId
+                       : (isLiveNearDoor(interactorId, 180.0f, true) ? interactorId : std::string{}));
                 tev.gadget = prev.trapKind.empty() ? "explosive" : prev.trapKind;
                 // Use the actual BoobyTrap actor's live Location (tracks swung DoorHinge leaf too!) rather than the Door center!
+                // Never pass prev.actorPtr (the SwatDoor itself) as trapIgnore: Reaction_DamageRadius::DealDamage() only ignores
+                // the trap DamageSource, NEVER the door's DoorModel (which is still closed at 0 deg on frame-0 opening triggers!).
                 FVector trapOrigin{prev.x, prev.y, prev.z};
-                AActor* trapIgnore = prev.trapPtr ? prev.trapPtr : prev.actorPtr;
+                AActor* trapIgnore = isDoorTrapPtrLive(prev) ? prev.trapPtr : nullptr;
                 auto ltit = g_sess.liveTraps.find(prev.trapId);
                 if (ltit != g_sess.liveTraps.end()) {
                     trapOrigin = {ltit->second.x, ltit->second.y, ltit->second.z};
@@ -7233,12 +7647,12 @@ static void PollLiveDoorsFast(int32_t tMs) {
                     // Verified in RWOSupport.u :: Reaction_DamageRadius::DealDamage() + Engine.dll execFastTrace (0x0286):
                     // RadiusActors / VisibleCollidingActors adds +24 UU Pawn.CollisionRadius;
                     // SEF-FRTE checks SameZone || FastTrace(0x0286), Vanilla/TSS/FR/SEF_FR checks FastTrace(0x0286).
-                    // If the trap triggered because its own door just opened/is open, ignore that opening door's DoorModel!
+                    // Never artificially skip the attached door's DoorModel: if triggered on frame-0 of door opening,
+                    // the physical DoorModel is still at 0 deg closed and blocks foreign-Zone targets in-game!
                     const float effRad = (tev.gadget == "alarm" || tev.gadget == "flash") ? rawRad : EffectiveRwoBlastRadius(rawRad, trapDropOff);
                     tev.radius = effRad;
                     if (tev.gadget != "alarm") {
-                        AActor* skipDoor = (doorJustOpened || curOpen) ? prev.actorPtr : nullptr;
-                        tev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapIgnore, skipDoor,
+                        tev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapIgnore,
                                                                      trapOrigin, effRad, 0.0f, 0.0f,
                                                                      false, &tev.effZ, &tev.hasEffZ);
                     }
@@ -7263,6 +7677,10 @@ static void PollLiveDoorsFast(int32_t tMs) {
         prev.hasC2 = curHasC2;
         prev.trapped = curTrapped;
         prev.trapTripped = curTrapTripped;
+        if (!curTrapped) {
+            prev.trapPtr = nullptr;
+            prev.trapNameIdx = -1;
+        }
     }
 }
 
@@ -7501,7 +7919,7 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
         const float reachRad = EffectiveRwoBlastRadius(firedRad, firedDropOff);
         pev.radius = reachRad;
         pev.duration = pr.duration;
-        pev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, ignoreObj, nullptr, blastPos, reachRad, 0.0f, 0.0f,
+        pev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, ignoreObj, blastPos, reachRad, 0.0f, 0.0f,
                                                      false, &pev.effZ, &pev.hasEffZ);
         g_sess.arch->events.push_back(std::move(pev));
     }
@@ -7586,7 +8004,7 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
             const float effRad = (prev.kind == "alarm" || prev.kind == "flash") ? rawRad : EffectiveRwoBlastRadius(rawRad, trapDropOff);
             ev.radius = effRad;
             if (prev.kind != "alarm") {
-                ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, prev.actorPtr, nullptr,
+                ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, prev.actorPtr,
                                                             {prev.x, prev.y, prev.z}, effRad, 0.0f, 0.0f,
                                                             false, &ev.effZ, &ev.hasEffZ);
             }
@@ -7974,17 +8392,24 @@ static void TrackPepperBallImpact(AActor* ball, const ClassOffsets& co, int32_t 
         }
     }
 
+    const int32_t curNameIdx = ReadInt32(ball, 0x20);
     auto& pb = g_sess.pepperBalls[ball];
+    if (pb.firstSeenMs != 0 && pb.actorNameIdx >= 0 && curNameIdx >= 0 && curNameIdx != pb.actorNameIdx) {
+        // Exact UE2 Name.Index mismatch -> recycled heap address for a brand-new rapid-fire pepper-ball!
+        pb = {};
+    }
     if (pb.firstSeenMs == 0) {
         pb.firstSeenMs = tMs;
+        pb.actorNameIdx = curNameIdx;
         pb.actorId = ResolvePepperBallShooterId(ball, co);
     }
     if (pb.cloudEmitted) {
-        // Detect recycled UE2 actor heap address for a brand-new pepper-ball!
+        // Fallback heuristic when actorNameIdx is unavailable
         const bool movedFar = (std::hypot(loc.X - pb.lastX, loc.Y - pb.lastY) > 20.0f || std::fabs(loc.Z - pb.lastZ) > 20.0f);
-        if ((tMs - pb.hitMs) > 600 && (!isHit || movedFar)) {
+        if ((pb.actorNameIdx < 0 || curNameIdx < 0) && (tMs - pb.hitMs) > 600 && (!isHit || movedFar)) {
             pb = {};
             pb.firstSeenMs = tMs;
+            pb.actorNameIdx = curNameIdx;
             pb.actorId = ResolvePepperBallShooterId(ball, co);
         } else {
             return;
@@ -8507,7 +8932,7 @@ static void EmitProjectileDetonation(ProjectileTrack& pt, ULevel* level, AActor*
             }
         }
         if (indoorCeiling) {
-            dev.blastPoly = ComputeRwoBlastOcclusionPoly(level, projActor, nullptr, loc, pt.radius, 0.0f, 66.0f, true,
+            dev.blastPoly = ComputeRwoBlastOcclusionPoly(level, projActor, loc, pt.radius, 0.0f, 66.0f, true,
                                                          &dev.effZ, &dev.hasEffZ);
             g_sess.arch->events.push_back(std::move(dev));
             return;
@@ -8579,15 +9004,17 @@ static void TrySettleBaton(ProjectileTrack& pt, AActor* a, const ClassOffsets& c
 }
 
 static bool IsRecycledProjectilePtr(const ProjectileTrack& pt, AActor* a, const ClassOffsets& co, const FVector& loc, int32_t tMs) {
-    if (pt.kind != co.gadgetKind) return true;
-    // Exact UE2 object identity check: every spawned grenade actor receives a unique UObject::Name.Index
-    // (e.g. StingGrenadeProjectile0, 1, 2...). Even when a spent Stinger/Frag/RPG keeps sliding >45 UU during
-    // its 3.0s post-detonation Sleep(3.0), or a spent Flashbang/Ninebang/Gas/Smoke canister rolls down stairs,
-    // its Name.Index stays identical -> NEVER falsely treated as a newly thrown recycled pointer!
+    // Check exact UE2 object identity (UObject::Name.Index) FIRST!
+    // Must precede kind comparison because ResolveProjectileKindAndSource can specialize co.gadgetKind
+    // (e.g. "frag"/"gl" -> "gl_frag", or "suicide_vest" -> "rpg") on the EXACT same live projectile instance!
     const int32_t curNameIdx = ReadInt32(a, 0x20);
     if (pt.actorNameIdx >= 0 && curNameIdx >= 0) {
         return (curNameIdx != pt.actorNameIdx);
     }
+    const bool kindCompat = (pt.kind == co.gadgetKind) ||
+                            (pt.kind == "gl_frag" && (co.gadgetKind == "frag" || co.gadgetKind == "gl")) ||
+                            (pt.kind == "rpg" && co.gadgetKind == "suicide_vest");
+    if (!kindCompat) return true;
     if (!pt.active && pt.detonateMs < 0) return true;
     // Fallback spent-state checks when actorNameIdx is unavailable
     if (pt.kind == "baton") {
@@ -8625,9 +9052,11 @@ static void PollActiveProjectilesFast(int32_t tMs) {
         UClass* cls = g_fnGetClass(reinterpret_cast<const UObject*>(pt.actorPtr));
         if (!IsValidPtr(cls)) continue;
         const auto& co = GetClassOffsets(cls);
-        if (!co.isProjectile) continue;
+        const int32_t curNameIdx = ReadInt32(pt.actorPtr, 0x20);
+        const bool recycledNow = !co.isProjectile ||
+                                 (pt.actorNameIdx >= 0 && curNameIdx >= 0 && curNameIdx != pt.actorNameIdx);
 
-        if (!IsActorLive(pt.actorPtr, co)) {
+        if (recycledNow || !IsActorLive(pt.actorPtr, co)) {
             AActor* deadPtr = pt.actorPtr;
             pt.active = false;
             pt.actorPtr = nullptr;
@@ -8817,10 +9246,30 @@ static void AppendEvidencePathSample(std::vector<EvSample>& path, int32_t tMs,
     path.push_back({tMs, x, y, z});
 }
 
+static inline bool IsEvidenceBindingStale(const EvidenceSnapshot& ev, AActor* a, UClass* cls, int32_t curNameIdx) noexcept {
+    if (ev.actorPtr != a) return true;
+    if (ev.actorClass && cls && cls != ev.actorClass) return true;
+    if (ev.actorNameIdx >= 0 && curNameIdx >= 0 && curNameIdx != ev.actorNameIdx) return true;
+    return false;
+}
+
 static size_t EnsureEvidenceRegistered(AActor* a, const ClassOffsets& co, int32_t tMs, bool isInitial) {
     if (!g_sess.arch || !IsValidPtr(a)) return static_cast<size_t>(-1);
+    UClass* cls = g_fnGetClass ? g_fnGetClass(reinterpret_cast<const UObject*>(a)) : nullptr;
+    const int32_t curNameIdx = ReadInt32(a, 0x20);
     auto it = g_sess.evidenceByPtr.find(a);
-    if (it != g_sess.evidenceByPtr.end()) return it->second;
+    if (it != g_sess.evidenceByPtr.end()) {
+        if (it->second < g_sess.arch->evidence.size()) {
+            EvidenceSnapshot& prev = g_sess.arch->evidence[it->second];
+            const bool stale = IsEvidenceBindingStale(prev, a, cls, curNameIdx);
+            const bool redroppedAfterReclaim = (!prev.active && prev.reclaimMs >= 0);
+            if (!stale && !redroppedAfterReclaim) {
+                return it->second;
+            }
+            prev.actorPtr = nullptr;
+        }
+        g_sess.evidenceByPtr.erase(it);
+    }
 
     FVector loc{};
     if (!ResolveEvidencePos(a, co, loc)) return static_cast<size_t>(-1);
@@ -8903,6 +9352,8 @@ static size_t EnsureEvidenceRegistered(AActor* a, const ClassOffsets& co, int32_
 
     ev.active = true;
     ev.actorPtr = a;
+    ev.actorClass = cls;
+    ev.actorNameIdx = curNameIdx;
     if (co.isEquipModel && co.offAtRestNotified >= 0 && co.maskAtRestNotified &&
         ReadBoolProp(a, co.offAtRestNotified, co.maskAtRestNotified)) {
         ev.atRestSynced = true;
@@ -9074,8 +9525,25 @@ static void EmitRoeViolation(
 static void PollSwatProceduresRoe(AActor* levelInfo, const ClassOffsets& lco, int32_t tMs, bool seedOnly);
 
 static inline bool IsCurrentLevelChanging() noexcept {
+    if (g_sess.levelUnloaded) return true;
     if (!IsValidPtr(g_sess.lastLevelInfo) || g_sess.lastLevelChangeOff < 0 || !g_sess.lastLevelChangeMask) return false;
+    const uint8_t* flagAddr = reinterpret_cast<const uint8_t*>(g_sess.lastLevelInfo) + g_sess.lastLevelChangeOff;
+    if (!IsReadableRange(flagAddr, sizeof(uint32_t))) {
+        // Old LevelInfo page was unmapped during UE2 map teardown/GC -> latch levelUnloaded until next live ULevel::Tick!
+        g_sess.lastLevelInfo = nullptr;
+        g_sess.lastLevelChangeOff = -1;
+        g_sess.lastLevelChangeMask = 0;
+        g_sess.levelUnloaded = true;
+        return true;
+    }
     return ReadBoolProp(g_sess.lastLevelInfo, g_sess.lastLevelChangeOff, g_sess.lastLevelChangeMask);
+}
+
+static inline bool IsSampleLoopInterestingClass(const ClassOffsets& co) noexcept {
+    return co.isDoor || co.isBomb || co.isBoobyTrap || co.isWorldEvidence || co.isWieldEvidence ||
+           co.isEquipModel || co.isReactiveWorldObj || co.isTriggerVolume || co.isVipGoal ||
+           co.isItemGoal || co.isBriefcase || co.isProjectile || co.isEmtRecord ||
+           co.isSwatPlayer || co.isSwatEnemy || co.isSwatHostage || co.isSwatOfficer || co.isSniperPawn;
 }
 
 static void SampleWorldTick(ULevel* level) {
@@ -9086,7 +9554,8 @@ static void SampleWorldTick(ULevel* level) {
 
     AActor* levelInfo = actors.data[0];
     if (!IsValidPtr(levelInfo) || !g_fnGetClass) return;
-    const auto& lco = GetClassOffsets(g_fnGetClass(reinterpret_cast<const UObject*>(levelInfo)));
+    // Value copy (NOT const auto&!) because BeginNewRound() below calls ClearAllReflectionCaches()!
+    const ClassOffsets lco = GetClassOffsets(g_fnGetClass(reinterpret_cast<const UObject*>(levelInfo)));
 
     // FRTE2 SwatRepo::PreLevelChangeCleanup runs Destroy(Timer) + "obj garbage" + Destroy(Pawn) while LevelInfo.bLevelChange == true.
     // Bail out immediately (and flush any active round safely) before dereferencing any half-GC'd pawns, timers, or controllers!
@@ -9104,6 +9573,7 @@ static void SampleWorldTick(ULevel* level) {
         g_sess.lastLevelInfo = nullptr;
         g_sess.lastLevelChangeOff = -1;
         g_sess.lastLevelChangeMask = 0;
+        g_sess.levelUnloaded = true;
         g_sess.initialSnapshotDone = false;
         g_sess.hasHumanPlayer = false;
         g_sess.clockAnchored = false;
@@ -9114,14 +9584,6 @@ static void SampleWorldTick(ULevel* level) {
         g_sess.lastSampleQpc = QpcNow();
         return;
     }
-    g_sess.lastLevelInfo = levelInfo;
-    g_sess.lastLevelChangeOff = lco.offLevelChange;
-    g_sess.lastLevelChangeMask = lco.maskLevelChange;
-    if (lco.offTimeSeconds >= 0) {
-        const float ts = ReadFloat(levelInfo, lco.offTimeSeconds);
-        if (ts > 0.0f) g_sess.lastLevelTimeSec = ts;
-    }
-
     // Check NetMode: 0=Standalone, 1=DedicatedServer, 2=ListenServer, 3=Client
     const uint8_t netMode = (lco.offNetMode >= 0) ? ReadByte(levelInfo, lco.offNetMode) : 1;
     g_sess.lastNetMode = netMode;
@@ -9145,6 +9607,10 @@ static void SampleWorldTick(ULevel* level) {
             g_sess.arch.reset();
         }
         g_sess.level = nullptr;
+        g_sess.lastLevelInfo = nullptr;
+        g_sess.lastLevelChangeOff = -1;
+        g_sess.lastLevelChangeMask = 0;
+        g_sess.levelUnloaded = true;
         g_sess.endedStandaloneLevel = nullptr;
         g_sess.endedStandaloneGame = nullptr;
         g_sess.endedStandaloneTs = -1.0f;
@@ -9157,6 +9623,16 @@ static void SampleWorldTick(ULevel* level) {
         g_sess.retiredPlayerPawns.clear();
         g_sess.lastSampleQpc = QpcNow();
         return;
+    }
+
+    // Only latch lastLevelInfo / clear levelUnloaded after confirming this is the real playable GLevel (never GEntry or GUI menu!)
+    g_sess.lastLevelInfo = levelInfo;
+    g_sess.lastLevelChangeOff = lco.offLevelChange;
+    g_sess.lastLevelChangeMask = lco.maskLevelChange;
+    g_sess.levelUnloaded = false;
+    if (lco.offTimeSeconds >= 0) {
+        const float ts = ReadFloat(levelInfo, lco.offTimeSeconds);
+        if (ts > 0.0f) g_sess.lastLevelTimeSec = ts;
     }
 
     // Pre-read current Standalone GameInfo / SwatGameState / TimeSeconds BEFORE checking endedStandaloneLevel!
@@ -9472,8 +9948,15 @@ static void SampleWorldTick(ULevel* level) {
         bool hasLivePawn = false;
         bool effectiveSpectator = false;
     };
+    struct InterestingActorRef {
+        AActor* actor = nullptr;
+        UClass* cls = nullptr;
+        const ClassOffsets* co = nullptr;
+    };
     std::vector<LiveHumanInfo> liveHumanInfos;
     std::vector<ConnectedPcInfo> connectedPcs;
+    std::vector<InterestingActorRef> interestingActors;
+    interestingActors.reserve(256);
     int32_t curAliveHumanPlayers = 0;
     int32_t curConnectedHumanPlayers = 0;
     for (int32_t i = 1; i < actors.count; ++i) {
@@ -9483,6 +9966,9 @@ static void SampleWorldTick(ULevel* level) {
         if (!IsValidPtr(cls)) continue;
         const auto& co = GetClassOffsets(cls);
         if (!IsActorLive(a, co)) continue;
+        if (IsSampleLoopInterestingClass(co)) {
+            interestingActors.push_back({a, cls, &co});
+        }
 
         if (co.isPlayerController && co.offPRI >= 0) {
             AActor* pri = static_cast<AActor*>(ReadPtr(a, co.offPRI));
@@ -9710,8 +10196,9 @@ static void SampleWorldTick(ULevel* level) {
     g_sess.forceInvRefresh = false;
 
     // Track which projectiles, units & CO-OP collectible evidence are still alive this sample
-    std::unordered_set<AActor*> seenProjs;
-    std::unordered_set<AActor*> seenEvidence;
+    // Projectile & evidence sets store packed (ptr, Name.Index) identities so same-tick heap reuse still finalizes old entries!
+    std::unordered_set<uint64_t> seenProjs;
+    std::unordered_set<uint64_t> seenEvidence;
     std::unordered_set<AActor*> seenUnitPtrs;
     std::unordered_set<std::string> sampledUnitIdsThisTick;
     AActor* foundBriefcaseActor = nullptr;
@@ -9742,13 +10229,10 @@ static void SampleWorldTick(ULevel* level) {
     };
     std::vector<PostStunFixItem> postStunFixes;
 
-    for (int32_t i = 1; i < actors.count; ++i) {
-        AActor* a = actors.data[i];
-        if (!IsValidPtr(a)) continue;
-        UClass* cls = g_fnGetClass(reinterpret_cast<const UObject*>(a));
-        if (!IsValidPtr(cls)) continue;
-        const auto& co = GetClassOffsets(cls);
-        if (!IsActorLive(a, co)) continue;
+    for (const auto& ia : interestingActors) {
+        AActor* a = ia.actor;
+        UClass* cls = ia.cls;
+        const auto& co = *ia.co;
 
         // 1. Dynamic Doors: initial per-round snapshot (diff pass runs below via liveDoors)
         if (co.isDoor) {
@@ -9811,9 +10295,27 @@ static void SampleWorldTick(ULevel* level) {
             const bool hidden = (co.offHidden >= 0 && co.maskHidden && ReadBoolProp(a, co.offHidden, co.maskHidden));
             const bool secured = (co.offEvSecured >= 0 && co.maskEvSecured && ReadBoolProp(a, co.offEvSecured, co.maskEvSecured));
             const bool destroyed = (co.offEvDestroyed >= 0 && co.maskEvDestroyed && ReadBoolProp(a, co.offEvDestroyed, co.maskEvDestroyed));
+            const int32_t evNameIdx = ReadInt32(a, 0x20);
             auto eit = g_sess.evidenceByPtr.find(a);
             if (eit != g_sess.evidenceByPtr.end()) {
-                seenEvidence.insert(a);
+                bool detachOld = (eit->second >= g_sess.arch->evidence.size());
+                if (!detachOld) {
+                    EvidenceSnapshot& oldEv = g_sess.arch->evidence[eit->second];
+                    const bool recycled = IsEvidenceBindingStale(oldEv, a, cls, evNameIdx);
+                    const bool redroppedAfterReclaim = (!oldEv.active && oldEv.reclaimMs >= 0 && !hidden && !secured && !destroyed);
+                    if (recycled || redroppedAfterReclaim) {
+                        // Detach old entry (if recycled while active, seenEvidence won't contain old identity so cleanup finalizes it!)
+                        if (!oldEv.active) oldEv.actorPtr = nullptr;
+                        detachOld = true;
+                    }
+                }
+                if (detachOld) {
+                    g_sess.evidenceByPtr.erase(eit);
+                    eit = g_sess.evidenceByPtr.end();
+                }
+            }
+            if (eit != g_sess.evidenceByPtr.end()) {
+                seenEvidence.insert(PackActorIdentity(a, evNameIdx));
                 EvidenceSnapshot& ev = g_sess.arch->evidence[eit->second];
                 if (ev.active) {
                     if (secured || (co.isEquipModel && hidden) || (co.isWorldEvidence && hidden)) {
@@ -9897,7 +10399,7 @@ static void SampleWorldTick(ULevel* level) {
                 }
                 if (usable) {
                     const size_t eidx = EnsureEvidenceRegistered(a, co, tMs, doInitialSnap);
-                    if (eidx != static_cast<size_t>(-1)) seenEvidence.insert(a);
+                    if (eidx != static_cast<size_t>(-1)) seenEvidence.insert(PackActorIdentity(a, evNameIdx));
                 }
             }
             continue;
@@ -9993,7 +10495,8 @@ static void SampleWorldTick(ULevel* level) {
                 TrackPepperBallImpact(a, co, tMs, false);
                 continue;
             }
-            seenProjs.insert(a);
+            const int32_t projNameIdx = ReadInt32(a, 0x20);
+            seenProjs.insert(PackActorIdentity(a, projNameIdx));
             const FVector loc = ReadVec(a, co.offLoc);
             if (!std::isfinite(loc.X) || !std::isfinite(loc.Y)) continue;
 
@@ -10002,6 +10505,12 @@ static void SampleWorldTick(ULevel* level) {
                 (pit->second >= g_sess.arch->projectiles.size() ||
                  IsRecycledProjectilePtr(g_sess.arch->projectiles[pit->second], a, co, loc, tMs))) {
                 // UE2 recycled a freed grenade's heap address for a brand-new projectile!
+                // Old projectile's (actorPtr, actorNameIdx) is NOT in seenProjs so post-loop cleanup finalizes it cleanly;
+                // detach already-inactive entries right away so they never alias onto the new projectile.
+                if (pit->second < g_sess.arch->projectiles.size()) {
+                    auto& oldPr = g_sess.arch->projectiles[pit->second];
+                    if (!oldPr.active) oldPr.actorPtr = nullptr;
+                }
                 g_sess.projByPtr.erase(pit);
                 pit = g_sess.projByPtr.end();
             }
@@ -10201,25 +10710,28 @@ static void SampleWorldTick(ULevel* level) {
                 ReadBoolProp(a, co.offEmtEvacuated, co.maskEmtEvacuated) &&
                 co.offEmtTargetPawn >= 0) {
                 AActor* targetPawn = static_cast<AActor*>(ReadPtr(a, co.offEmtTargetPawn));
-                if (IsValidPtr(targetPawn) && g_sess.evacuatedPawns.insert(targetPawn).second) {
-                    const std::string tid = LookupActorUnitId(targetPawn);
-                    if (!tid.empty()) {
-                        ReplayEvent eev{};
-                        eev.tMs = tMs;
-                        eev.type = "emt_evac";
-                        eev.targetId = tid;
-                        const uint8_t mode = (co.offEmtCleanupMode >= 0) ? ReadByte(a, co.offEmtCleanupMode) : 0;
-                        if (mode == 1) eev.gadget = "suspect";
-                        else if (mode == 2) eev.gadget = "civilian";
-                        else if (mode == 3 || mode == 4) eev.gadget = "officer";
-                        auto lit = g_sess.unitLast.find(tid);
-                        if (lit != g_sess.unitLast.end() && lit->second.hasSample) {
-                            eev.x = lit->second.x; eev.y = lit->second.y; eev.z = lit->second.z;
+                if (IsValidPtr(targetPawn) && IsReadableRange(targetPawn, 0x28)) {
+                    const uint64_t evacKey = PackActorIdentity(targetPawn, ReadInt32(targetPawn, 0x20));
+                    if (g_sess.evacuatedPawns.insert(evacKey).second) {
+                        const std::string tid = LookupActorUnitId(targetPawn);
+                        if (!tid.empty()) {
+                            ReplayEvent eev{};
+                            eev.tMs = tMs;
+                            eev.type = "emt_evac";
+                            eev.targetId = tid;
+                            const uint8_t mode = (co.offEmtCleanupMode >= 0) ? ReadByte(a, co.offEmtCleanupMode) : 0;
+                            if (mode == 1) eev.gadget = "suspect";
+                            else if (mode == 2) eev.gadget = "civilian";
+                            else if (mode == 3 || mode == 4) eev.gadget = "officer";
+                            auto lit = g_sess.unitLast.find(tid);
+                            if (lit != g_sess.unitLast.end() && lit->second.hasSample) {
+                                eev.x = lit->second.x; eev.y = lit->second.y; eev.z = lit->second.z;
+                            }
+                            if (co.offEmtEventName >= 0) {
+                                eev.text = ReadFNameProp(a, co.offEmtEventName);
+                            }
+                            g_sess.arch->events.push_back(std::move(eev));
                         }
-                        if (co.offEmtEventName >= 0) {
-                            eev.text = ReadFNameProp(a, co.offEmtEventName);
-                        }
-                        g_sess.arch->events.push_back(std::move(eev));
                     }
                 }
             }
@@ -10379,15 +10891,36 @@ static void SampleWorldTick(ULevel* level) {
         const bool reported = (!um.noReport && co.offReportedToTOC >= 0 && co.maskReportedToTOC &&
                                ReadBoolProp(a, co.offReportedToTOC, co.maskReportedToTOC));
 
+        const bool evacuated = (g_sess.evacuatedPawns.find(PackActorIdentity(a, ReadInt32(a, 0x20))) != g_sess.evacuatedPawns.end());
+        const bool canBeStunned = (!co.isSniperPawn && !isDead && !isIncap && !evacuated);
+        // Koujing 1 (100% faithful to in-game SWAT4/Tyrion stun lock state + pure recorder bug fixes):
+        //  1) Dead / incapacitated / EMT-evacuated units NEVER keep stale SwatPawn.bIs* stun rings (Bug #1 fix).
+        //  2) Living AI units are reported stunned whenever either:
+        //     (a) CommanderAction.Current*Goal has a live achievingAction (StunnedAction != None), which genuinely
+        //         locks RU_ARMS|RU_LEGS at priority 95 + LockAim() + DisableSenses() in-game — including real Tyrion
+        //         preemption-restarts after kneeling/cuffing/flinch (where bGoalFailed may still be true from the
+        //         earlier preemption; see Tyrion AI_Goal.uc:197); OR
+        //     (b) SwatAICharacter.LastTime* + *Duration > Level.TimeSeconds (covers tick-0 before Tyrion matches and
+        //         active weapon timers during brief preemption, while naturally expiring during 3s cuffing when
+        //         achievingAction == None — Bug #2 fix for lingering 1.5s melee stuns during cuffing!).
+        //  3) When StunnedAction restarts after a preemption gap for the same LastTime*, preserve the original
+        //     non-lethal subtype (melee/beanbag/baton/melee_taser/pepper_ball) and suppress phantom duplicate hit events.
+        const bool hasAiFlashTimer  = (!co.isSwatPlayer && co.offLastTimeFlash  >= 0 && co.offFlashDur  >= 0);
+        const bool hasAiGasTimer    = (!co.isSwatPlayer && co.offLastTimeGas    >= 0 && co.offGasDur    >= 0);
+        const bool hasAiPepperTimer = (!co.isSwatPlayer && co.offLastTimePepper >= 0 && co.offPepperDur >= 0);
+        const bool hasAiStungTimer  = (!co.isSwatPlayer && co.offLastTimeStung  >= 0 && co.offStungDur  >= 0);
+        const bool hasAiTasedTimer  = (!co.isSwatPlayer && co.offLastTimeTased  >= 0 && co.offTasedDur  >= 0);
+        const bool hasAiC2Timer     = (!co.isSwatPlayer && co.offLastTimeC2     >= 0 && co.offC2Dur     >= 0);
+
         uint32_t stunMask = 0;
         bool stungGoalChecked = false;
         bool stungGoalHasGrenade = false;
         bool stungGoalIsMeleeFlag = false;
         int32_t playerStingWeaponEnum = -1;
-        if (co.offFlash >= 0 && co.maskFlash && ReadBoolProp(a, co.offFlash, co.maskFlash)) stunMask |= 1u;
-        if (co.offGas >= 0 && co.maskGas && ReadBoolProp(a, co.offGas, co.maskGas)) stunMask |= 2u;
-        if (co.offPepper >= 0 && co.maskPepper && ReadBoolProp(a, co.offPepper, co.maskPepper)) stunMask |= 4u;
-        if (co.offStung >= 0 && co.maskStung && ReadBoolProp(a, co.offStung, co.maskStung)) {
+        if (canBeStunned && co.offFlash >= 0 && co.maskFlash && ReadBoolProp(a, co.offFlash, co.maskFlash)) stunMask |= 1u;
+        if (canBeStunned && co.offGas >= 0 && co.maskGas && ReadBoolProp(a, co.offGas, co.maskGas)) stunMask |= 2u;
+        if (canBeStunned && co.offPepper >= 0 && co.maskPepper && ReadBoolProp(a, co.offPepper, co.maskPepper)) stunMask |= 4u;
+        if (canBeStunned && co.offStung >= 0 && co.maskStung && ReadBoolProp(a, co.offStung, co.maskStung)) {
             // SwatPlayer.LastStingWeapon: 0=StingGrenade, 1=LessLethalShotgun(Beanbag/Rubber/Training), 2=TripleBatonRound, 3=DirectGrenadeHit, 4=MeleeAttack
             if (co.offLastStingWeapon >= 0) {
                 playerStingWeaponEnum = static_cast<int32_t>(ReadByte(a, co.offLastStingWeapon));
@@ -10405,8 +10938,8 @@ static void SampleWorldTick(ULevel* level) {
                 stunMask |= 8u;
             }
         }
-        if (co.offTased >= 0 && co.maskTased && ReadBoolProp(a, co.offTased, co.maskTased)) stunMask |= 16u;
-        if (co.offStunC2 >= 0 && co.maskStunC2 && ReadBoolProp(a, co.offStunC2, co.maskStunC2)) stunMask |= 32u;
+        if (canBeStunned && co.offTased >= 0 && co.maskTased && ReadBoolProp(a, co.offTased, co.maskTased)) stunMask |= 16u;
+        if (canBeStunned && co.offStunC2 >= 0 && co.maskStunC2 && ReadBoolProp(a, co.offStunC2, co.maskStunC2)) stunMask |= 32u;
         // Also check SwatPlayer / NetPlayer float stun timers as belt-and-suspenders across SP, MP PVE, and MP PVP!
         // NOTE: In FR/SEF_FR/FRTE/FRTE2, SwatPlayer::ApplyHitEffect() (gunshot aim-punch, shield hit,
         // flashbang/C2 camera shake) reuses LastStungTime/LastStungDuration with HitEvent=true while
@@ -10415,7 +10948,7 @@ static void SampleWorldTick(ULevel* level) {
         // SetIsStung(true), NEVER promote LastStungTime on SwatPlayer when bIsStung exists (or HitEvent is true).
         const bool playerHitEvent = (co.isSwatPlayer && co.offHitEvent >= 0 && co.maskHitEvent &&
                                      ReadBoolProp(a, co.offHitEvent, co.maskHitEvent));
-        if (co.isSwatPlayer && !isDead && !isIncap && g_sess.lastLevelTimeSec > 0.01f) {
+        if (co.isSwatPlayer && canBeStunned && g_sess.lastLevelTimeSec > 0.01f) {
             const float nowTsP = g_sess.lastLevelTimeSec;
             auto pTimerAct = [&](int32_t offL, int32_t offD) -> bool {
                 if (offL < 0 || offD < 0) return false;
@@ -10438,13 +10971,28 @@ static void SampleWorldTick(ULevel* level) {
             }
             if ((stunMask & 16u) == 0 && pTimerAct(co.offLastTimeTased, co.offTasedDur)) stunMask |= 16u;
         }
+        // Pre-compute LastTime* refresh & same-impact signals before AI stun goal inspection so:
+        //  - Fresh post-hit refreshes aren't hijacked by an older StungGoal's StingGrenade metadata, and
+        //  - Preemption-restarts of the same LastTime* preserve subtype without emitting duplicate hit events!
+        const float curLastStungSec = (co.offLastTimeStung >= 0) ? ReadFloat(a, co.offLastTimeStung) : -1.0f;
+        const float curLastTasedSec = (co.offLastTimeTased >= 0) ? ReadFloat(a, co.offLastTimeTased) : -1.0f;
+        const float curLastGasSec = (co.offLastTimeGas >= 0) ? ReadFloat(a, co.offLastTimeGas) : -1.0f;
+        const float curLastPepperSec = (co.offLastTimePepper >= 0) ? ReadFloat(a, co.offLastTimePepper) : -1.0f;
+        const bool stungRefreshed = (!playerHitEvent && curLastStungSec > 0.01f && ls.lastStungTimeSec > 0.01f && curLastStungSec > ls.lastStungTimeSec + 0.05f);
+        const bool tasedRefreshed = (curLastTasedSec > 0.01f && ls.lastTasedTimeSec > 0.01f && curLastTasedSec > ls.lastTasedTimeSec + 0.05f);
+        const bool gasRefreshed = (curLastGasSec > 0.01f && ls.lastGasTimeSec > 0.01f && curLastGasSec > ls.lastGasTimeSec + 0.05f);
+        const bool pepperRefreshed = (curLastPepperSec > 0.01f && ls.lastPepperTimeSec > 0.01f && curLastPepperSec > ls.lastPepperTimeSec + 0.05f);
+        const bool sameStungImpact = (!co.isSwatPlayer && curLastStungSec > 0.01f && ls.lastStungTimeSec > 0.01f && std::fabs(curLastStungSec - ls.lastStungTimeSec) <= 0.05f);
+        const bool sameTasedImpact = (!co.isSwatPlayer && curLastTasedSec > 0.01f && ls.lastTasedTimeSec > 0.01f && std::fabs(curLastTasedSec - ls.lastTasedTimeSec) <= 0.05f);
+        const bool sameGasImpact = (!co.isSwatPlayer && curLastGasSec > 0.01f && ls.lastGasTimeSec > 0.01f && std::fabs(curLastGasSec - ls.lastGasTimeSec) <= 0.05f);
+        const bool samePepperImpact = (!co.isSwatPlayer && curLastPepperSec > 0.01f && ls.lastPepperTimeSec > 0.01f && std::fabs(curLastPepperSec - ls.lastPepperTimeSec) <= 0.05f);
+
         // Authoritative O(1) pure-memory AI stun detection across ALL SWAT4 versions (Vanilla 1.1 ~ TSS ~ SEF ~ FR ~ FRTE):
-        // 1) SwatAI.Commander (CommanderGoal) -> achievingAction (CommanderAction) -> Current*Goal (!bDeleted && !bGoalFailed && !bGoalAchieved).
-        //    Works identically for SwatOfficer (which extends SwatAI directly, NOT SwatAICharacter!), SwatEnemy, and SwatHostage!
-        //    Always inspected (not gated by stunMask==0) so StungGoal.StingGrenade (None => beanbag/baton/melee, !=None => stinger)
-        //    and StungGoal.isMelee are read reliably even when SwatPawn.bIsStung is already true!
-        // 2) SwatAICharacter (SwatEnemy & SwatHostage) (LastTime* + *Duration > Level.TimeSeconds) float timers (catches exact first tick!).
-        if (!co.isSwatPlayer && !co.isSniperPawn && !isDead && !isIncap) {
+        // 1) SwatAI.Commander (CommanderGoal) -> achievingAction (CommanderAction) -> Current*Goal with a live
+        //    achievingAction (StunnedAction != None) — works identically for SwatOfficer, SwatEnemy, and SwatHostage!
+        //    Parked/preempted goals (achievingAction == None, e.g. during 3s cuffing) do NOT fabricate stun.
+        // 2) SwatAICharacter (SwatEnemy & SwatHostage) (LastTime* + *Duration > Level.TimeSeconds) float timers.
+        if (!co.isSwatPlayer && canBeStunned) {
             if (g_fnGetClass) {
                 UObject* cmdAct = nullptr;
                 if (co.offAiCommander >= 0) {
@@ -10469,7 +11017,8 @@ static void SampleWorldTick(ULevel* level) {
                     UClass* caCls = g_fnGetClass(cmdAct);
                     if (IsValidPtr(caCls)) {
                         const auto& caCo = GetClassOffsets(caCls);
-                        auto getActiveGoal = [&](int32_t goalOff) -> UObject* {
+                        auto inspectGoal = [&](int32_t goalOff, bool hasAiTimer, bool& outIsActive) -> UObject* {
+                            outIsActive = false;
                             if (goalOff < 0) return nullptr;
                             UObject* g = static_cast<UObject*>(ReadPtr(cmdAct, goalOff));
                             if (!IsValidPtr(g)) return nullptr;
@@ -10478,35 +11027,57 @@ static void SampleWorldTick(ULevel* level) {
                             const auto& gCo = GetClassOffsets(gCls);
                             if (gCo.offGoalDeleted >= 0 && gCo.maskGoalDeleted &&
                                 ReadBoolProp(g, gCo.offGoalDeleted, gCo.maskGoalDeleted)) return nullptr;
-                            if (gCo.offGoalFailed >= 0 && gCo.maskGoalFailed &&
-                                ReadBoolProp(g, gCo.offGoalFailed, gCo.maskGoalFailed)) return nullptr;
                             if (gCo.offGoalAchieved >= 0 && gCo.maskGoalAchieved &&
                                 ReadBoolProp(g, gCo.offGoalAchieved, gCo.maskGoalAchieved)) return nullptr;
-                            if ((gCo.offGoalAchieved < 0 || gCo.offGoalFailed < 0) && gCo.fnGoalHasCompleted) {
-                                bool done = false;
-                                if (CallBoolUFunc(g, gCo.fnGoalHasCompleted, done) && done) return nullptr;
+                            const bool gFailed = (gCo.offGoalFailed >= 0 && gCo.maskGoalFailed &&
+                                                  ReadBoolProp(g, gCo.offGoalFailed, gCo.maskGoalFailed));
+                            if (gCo.offGoalAction >= 0) {
+                                UObject* gAct = static_cast<UObject*>(ReadPtr(g, gCo.offGoalAction));
+                                if (IsValidPtr(gAct) && IsReadableRange(gAct, 0x28)) {
+                                    outIsActive = true;
+                                    return g;
+                                }
+                                // achievingAction == None: parked/preempted goal (e.g. during 3s cuffing) must NOT
+                                // keep expired stuns active on SwatAICharacter (where LastTime*+*Duration covers tick 0).
+                                // On SwatOfficer (!hasAiTimer, never cuffed), allow tick-0 unmatched !gFailed goals.
+                                if (!hasAiTimer && !beingArr && !arrested && !gFailed) {
+                                    outIsActive = true;
+                                }
+                                return g;
+                            }
+                            if (!gFailed) {
+                                if (gCo.offGoalAchieved < 0 && gCo.fnGoalHasCompleted) {
+                                    bool done = false;
+                                    if (CallBoolUFunc(g, gCo.fnGoalHasCompleted, done) && done) return nullptr;
+                                }
+                                outIsActive = true;
                             }
                             return g;
                         };
-                        if (getActiveGoal(caCo.offCmdFlashGoal)) stunMask |= 1u;
-                        if (getActiveGoal(caCo.offCmdGasGoal)) stunMask |= 2u;
-                        if (getActiveGoal(caCo.offCmdPepperGoal)) stunMask |= 4u;
-                        if (UObject* sg = getActiveGoal(caCo.offCmdStungGoal)) {
-                            stungGoalChecked = true;
-                            const auto& sgCo = GetClassOffsets(g_fnGetClass(sg));
-                            if (sgCo.offStungGrenade >= 0 && IsValidPtr(ReadPtr(sg, sgCo.offStungGrenade))) {
-                                stungGoalHasGrenade = true;
+                        bool gActFlag = false;
+                        if (inspectGoal(caCo.offCmdFlashGoal, hasAiFlashTimer, gActFlag) && gActFlag) stunMask |= 1u;
+                        if (inspectGoal(caCo.offCmdGasGoal, hasAiGasTimer, gActFlag) && gActFlag) stunMask |= 2u;
+                        if (inspectGoal(caCo.offCmdPepperGoal, hasAiPepperTimer, gActFlag) && gActFlag) stunMask |= 4u;
+                        if (UObject* sgRaw = inspectGoal(caCo.offCmdStungGoal, hasAiStungTimer, gActFlag)) {
+                            const auto& sgCo = GetClassOffsets(g_fnGetClass(sgRaw));
+                            const bool sgIsMelee = (sgCo.offStungIsMelee >= 0 && sgCo.maskStungIsMelee &&
+                                                    ReadBoolProp(sgRaw, sgCo.offStungIsMelee, sgCo.maskStungIsMelee));
+                            const bool sgHasGren = (sgCo.offStungGrenade >= 0 && IsValidPtr(ReadPtr(sgRaw, sgCo.offStungGrenade)));
+                            if (gActFlag || !stungRefreshed) {
+                                stungGoalChecked = true;
+                                if (sgHasGren) stungGoalHasGrenade = true;
+                                if (sgIsMelee) stungGoalIsMeleeFlag = true;
                             }
-                            if (sgCo.offStungIsMelee >= 0 && sgCo.maskStungIsMelee &&
-                                ReadBoolProp(sg, sgCo.offStungIsMelee, sgCo.maskStungIsMelee)) {
-                                stungGoalIsMeleeFlag = true;
-                                stunMask = (stunMask & ~8u) | 64u;
-                            } else {
-                                stunMask |= 8u;
+                            if (gActFlag) {
+                                if (sgIsMelee) {
+                                    stunMask = (stunMask & ~8u) | 64u;
+                                } else {
+                                    stunMask |= 8u;
+                                }
                             }
                         }
-                        if (getActiveGoal(caCo.offCmdTasedGoal)) stunMask |= 16u;
-                        if (getActiveGoal(caCo.offCmdC2Goal)) stunMask |= 32u;
+                        if (inspectGoal(caCo.offCmdTasedGoal, hasAiTasedTimer, gActFlag) && gActFlag) stunMask |= 16u;
+                        if (inspectGoal(caCo.offCmdC2Goal, hasAiC2Timer, gActFlag) && gActFlag) stunMask |= 32u;
                     }
                 }
             }
@@ -10523,7 +11094,10 @@ static void SampleWorldTick(ULevel* level) {
                 if ((stunMask & 1u) == 0 && timerActive(co.offLastTimeFlash, co.offFlashDur)) stunMask |= 1u;
                 if ((stunMask & 2u) == 0 && timerActive(co.offLastTimeGas, co.offGasDur)) stunMask |= 2u;
                 if ((stunMask & 4u) == 0 && timerActive(co.offLastTimePepper, co.offPepperDur)) stunMask |= 4u;
-                if ((stunMask & (8u | 64u | 256u | 512u)) == 0 && timerActive(co.offLastTimeStung, co.offStungDur)) stunMask |= 8u;
+                if ((stunMask & (8u | 64u | 256u | 512u)) == 0 && timerActive(co.offLastTimeStung, co.offStungDur)) {
+                    if (stungGoalIsMeleeFlag) stunMask |= 64u;
+                    else stunMask |= 8u;
+                }
                 if ((stunMask & 16u) == 0 && timerActive(co.offLastTimeTased, co.offTasedDur)) stunMask |= 16u;
                 if ((stunMask & 32u) == 0 && timerActive(co.offLastTimeC2, co.offC2Dur)) stunMask |= 32u;
             }
@@ -10547,14 +11121,6 @@ static void SampleWorldTick(ULevel* level) {
 
         // Correlate Melee Attack (bit 64), Beanbag/Less-Lethal (bit 256), Triple Baton/Direct Hit (bit 512),
         // Melee Contact Taser (bit 128), Pepper-Ball (bit 1024), and Pepper Spray (bit 4) across ALL modes (SP/PVE/PVP)!
-        const float curLastStungSec = (co.offLastTimeStung >= 0) ? ReadFloat(a, co.offLastTimeStung) : -1.0f;
-        const float curLastTasedSec = (co.offLastTimeTased >= 0) ? ReadFloat(a, co.offLastTimeTased) : -1.0f;
-        const float curLastGasSec = (co.offLastTimeGas >= 0) ? ReadFloat(a, co.offLastTimeGas) : -1.0f;
-        const float curLastPepperSec = (co.offLastTimePepper >= 0) ? ReadFloat(a, co.offLastTimePepper) : -1.0f;
-        const bool stungRefreshed = (!playerHitEvent && curLastStungSec > 0.01f && ls.lastStungTimeSec > 0.01f && curLastStungSec > ls.lastStungTimeSec + 0.05f);
-        const bool tasedRefreshed = (curLastTasedSec > 0.01f && ls.lastTasedTimeSec > 0.01f && curLastTasedSec > ls.lastTasedTimeSec + 0.05f);
-        const bool gasRefreshed = (curLastGasSec > 0.01f && ls.lastGasTimeSec > 0.01f && curLastGasSec > ls.lastGasTimeSec + 0.05f);
-        const bool pepperRefreshed = (curLastPepperSec > 0.01f && ls.lastPepperTimeSec > 0.01f && curLastPepperSec > ls.lastPepperTimeSec + 0.05f);
 
         auto findNearbyMelee = [&](bool wantTaser) -> const RecentMeleeSwing* {
             const RecentMeleeSwing* best = nullptr;
@@ -10605,6 +11171,7 @@ static void SampleWorldTick(ULevel* level) {
         // 1) Stung/Dazed disambiguation: Stinger(8) vs Melee(64) vs Beanbag/Less-Lethal(256) vs TripleBaton/DirectHit(512)
         const bool anyStungNow = ((stunMask & (8u | 64u | 256u | 512u)) != 0);
         bool deferredStungRefresh = false;
+        bool isStungRestart = false;
         if (!anyStungNow) {
             ls.stungIsMelee = false;
             ls.activeStingKind = 0;
@@ -10614,39 +11181,46 @@ static void SampleWorldTick(ULevel* level) {
                 ls.stunStartMs = tMs;
             }
             const bool freshPendingSting = (ls.pendingStingMs > ls.appliedStingMs && (tMs - ls.pendingStingMs) <= 700);
+            isStungRestart = (!wasAnyStung && sameStungImpact && !stungRefreshed && !freshPendingSting);
             const RecentMeleeSwing* mHit = nullptr;
 
-            if (freshPendingSting) {
-                ls.activeStingKind = ls.pendingStingKind;
-                ls.appliedStingMs = ls.pendingStingMs;
+            if (isStungRestart) {
+                ls.activeStingKind = ls.lastImpactStingKind;
                 ls.stungIsMelee = (ls.activeStingKind == 4u);
-            }
-            if (playerStingWeaponEnum >= 0) {
-                if (playerStingWeaponEnum == 4) { ls.activeStingKind = 4u; ls.stungIsMelee = true; }
-                else if (playerStingWeaponEnum == 1) { ls.activeStingKind = 1u; ls.stungIsMelee = false; }
-                else if (playerStingWeaponEnum == 2 || playerStingWeaponEnum == 3) { ls.activeStingKind = 2u; ls.stungIsMelee = false; }
-                else if (!freshPendingSting) { ls.activeStingKind = 0u; ls.stungIsMelee = false; }
-            } else if (stungGoalIsMeleeFlag) {
-                ls.activeStingKind = 4u;
-                ls.stungIsMelee = true;
-                mHit = findNearbyMelee(false);
-            } else if (stungGoalHasGrenade && !freshPendingSting) {
-                ls.activeStingKind = 0u;
-                ls.stungIsMelee = false;
-            } else if (!freshPendingSting && ls.activeStingKind != 1u && ls.activeStingKind != 2u &&
-                       (!wasAnyStung || stungRefreshed || ls.stungIsMelee)) {
-                mHit = findNearbyMelee(false);
-                if (mHit != nullptr) {
+            } else {
+                if (freshPendingSting) {
+                    ls.activeStingKind = ls.pendingStingKind;
+                    ls.appliedStingMs = ls.pendingStingMs;
+                    ls.stungIsMelee = (ls.activeStingKind == 4u);
+                }
+                if (playerStingWeaponEnum >= 0) {
+                    if (playerStingWeaponEnum == 4) { ls.activeStingKind = 4u; ls.stungIsMelee = true; }
+                    else if (playerStingWeaponEnum == 1) { ls.activeStingKind = 1u; ls.stungIsMelee = false; }
+                    else if (playerStingWeaponEnum == 2 || playerStingWeaponEnum == 3) { ls.activeStingKind = 2u; ls.stungIsMelee = false; }
+                    else if (!freshPendingSting) { ls.activeStingKind = 0u; ls.stungIsMelee = false; }
+                } else if (stungGoalIsMeleeFlag) {
                     ls.activeStingKind = 4u;
                     ls.stungIsMelee = true;
+                    mHit = findNearbyMelee(false);
+                } else if (stungGoalHasGrenade && !freshPendingSting && !stungRefreshed) {
+                    ls.activeStingKind = 0u;
+                    ls.stungIsMelee = false;
+                } else if (!freshPendingSting && ls.activeStingKind != 1u && ls.activeStingKind != 2u &&
+                           (!wasAnyStung || stungRefreshed || ls.stungIsMelee)) {
+                    mHit = findNearbyMelee(false);
+                    if (mHit != nullptr) {
+                        ls.activeStingKind = 4u;
+                        ls.stungIsMelee = true;
+                    }
                 }
             }
+            ls.lastImpactStingKind = ls.activeStingKind;
 
             stunMask &= ~(8u | 64u | 256u | 512u);
             if (ls.activeStingKind == 4u || ls.stungIsMelee) {
                 stunMask |= 64u;
                 const bool prevMelee = ((ls.stunMask & 64u) != 0);
-                if (!prevMelee || stungRefreshed) {
+                if ((!prevMelee && !isStungRestart) || stungRefreshed) {
                     if (!mHit) mHit = findNearbyMelee(false);
                     ReplayEvent mev{};
                     mev.tMs = tMs;
@@ -10683,7 +11257,7 @@ static void SampleWorldTick(ULevel* level) {
             } else if (ls.activeStingKind == 1u) {
                 stunMask |= 256u;
                 const bool prevBb = ((ls.stunMask & 256u) != 0);
-                if (!prevBb || stungRefreshed || freshPendingSting) {
+                if ((!prevBb && !isStungRestart) || stungRefreshed || freshPendingSting) {
                     const bool useP = ((tMs - ls.pendingStingMs) <= 800 && ls.pendingStingKind == 1u);
                     if (useP && !ls.pendingStingActor.empty()) {
                         ls.lastStingActor = ls.pendingStingActor;
@@ -10706,7 +11280,7 @@ static void SampleWorldTick(ULevel* level) {
             } else if (ls.activeStingKind == 2u) {
                 stunMask |= 512u;
                 const bool prevBt = ((ls.stunMask & 512u) != 0);
-                if (!prevBt || stungRefreshed || freshPendingSting) {
+                if ((!prevBt && !isStungRestart) || stungRefreshed || freshPendingSting) {
                     const bool useP = ((tMs - ls.pendingStingMs) <= 800 && ls.pendingStingKind == 2u);
                     if (useP && !ls.pendingStingActor.empty()) {
                         ls.lastStingActor = ls.pendingStingActor;
@@ -10732,19 +11306,23 @@ static void SampleWorldTick(ULevel* level) {
             ls.tasedIsMelee = false;
         } else {
             const bool wasAnyTased = ((ls.stunMask & (16u | 128u)) != 0);
+            const bool isTasedRestart = (!wasAnyTased && sameTasedImpact && !tasedRefreshed);
             const RecentMeleeSwing* mtHit = nullptr;
-            if (!wasAnyTased || tasedRefreshed) {
+            if (isTasedRestart) {
+                ls.tasedIsMelee = ls.lastImpactTasedIsMelee;
+            } else if (!wasAnyTased || tasedRefreshed) {
                 mtHit = findNearbyMelee(true);
                 if (mtHit != nullptr) {
                     ls.tasedIsMelee = true;
-                } else if (!wasAnyTased) {
+                } else {
                     ls.tasedIsMelee = false;
                 }
             }
+            ls.lastImpactTasedIsMelee = ls.tasedIsMelee;
             if (ls.tasedIsMelee) {
                 stunMask = (stunMask & ~16u) | 128u;
                 const bool prevMt = ((ls.stunMask & 128u) != 0);
-                if (!prevMt || tasedRefreshed) {
+                if ((!prevMt && !isTasedRestart) || tasedRefreshed) {
                     ReplayEvent tev{};
                     tev.tMs = tMs;
                     tev.type = "melee_taser";
@@ -10766,18 +11344,26 @@ static void SampleWorldTick(ULevel* level) {
 
         // 3) CS Gas (bit 2) vs Pepper-Ball / CSBallBase (bit 1024): CSBallBase calls ReactToCSGas(Self)!
         const bool anyGasNow = ((stunMask & 2u) != 0);
+        bool isGasRestart = false;
         if (!anyGasNow) {
             ls.activeGasIsPepperBall = false;
         } else {
+            const bool wasAnyGas = ((ls.stunMask & (2u | 1024u)) != 0);
             const bool freshPendingGas = (ls.pendingGasMs > ls.appliedGasMs && (tMs - ls.pendingGasMs) <= 800);
-            if (freshPendingGas) {
+            isGasRestart = (!wasAnyGas && sameGasImpact && !gasRefreshed && !freshPendingGas);
+            if (isGasRestart) {
+                ls.activeGasIsPepperBall = ls.lastImpactGasIsPepperBall;
+            } else if (freshPendingGas) {
                 ls.activeGasIsPepperBall = ls.pendingGasIsPepperBall;
                 ls.appliedGasMs = ls.pendingGasMs;
+            } else if (gasRefreshed) {
+                ls.activeGasIsPepperBall = false;
             }
+            ls.lastImpactGasIsPepperBall = ls.activeGasIsPepperBall;
             if (ls.activeGasIsPepperBall) {
                 stunMask = (stunMask & ~2u) | 1024u;
                 const bool prevPb = ((ls.stunMask & 1024u) != 0);
-                if (!prevPb || gasRefreshed || freshPendingGas) {
+                if ((!prevPb && !isGasRestart) || gasRefreshed || freshPendingGas) {
                     const bool useP = ((tMs - ls.pendingGasMs) <= 1000 && ls.pendingGasIsPepperBall);
                     emitNonLethalHit("pepper_ball",
                                      useP ? ls.pendingGasActor : "",
@@ -10793,7 +11379,8 @@ static void SampleWorldTick(ULevel* level) {
         bool needPepperPostFix = false;
         if ((stunMask & 4u) != 0) {
             const bool prevPep = ((ls.stunMask & 4u) != 0);
-            if (!prevPep || pepperRefreshed) {
+            const bool isPepperRestart = (!prevPep && samePepperImpact && !pepperRefreshed);
+            if ((!prevPep && !isPepperRestart) || pepperRefreshed) {
                 const bool useP = ((tMs - ls.pendingPepperMs) <= 1000 && !ls.pendingPepperActor.empty());
                 if (useP) {
                     emitNonLethalHit("pepper_spray",
@@ -10938,7 +11525,6 @@ static void SampleWorldTick(ULevel* level) {
         }
         ls.shoulderLookPrev = shoulderLook;
 
-        const bool evacuated = (g_sess.evacuatedPawns.find(a) != g_sess.evacuatedPawns.end());
         uint32_t flags = 0;
         if (!isDead) flags |= 1u;
         if (crouched) flags |= 2u;
@@ -10969,6 +11555,10 @@ static void SampleWorldTick(ULevel* level) {
         std::string activeAmmo;
         std::string invStr;
         void* activeItemPtr = nullptr;
+        UClass* activeItemCls = nullptr;
+        int32_t activeItemNameIdx = -1;
+        int32_t activeInMagRounds = -1;
+        bool hasActiveInMag = false;
         if (co.isSniperPawn) {
             if (co.offSniperRifle >= 0) {
                 activeItemPtr = ReadPtr(a, co.offSniperRifle);
@@ -10981,25 +11571,33 @@ static void SampleWorldTick(ULevel* level) {
             }
             if (IsValidPtr(activeItemPtr)) {
                 UObject* actObj = static_cast<UObject*>(activeItemPtr);
-                if (activeItemPtr == ls.lastWeaponPtr && !ls.weapon.empty()) {
+                activeItemCls = g_fnGetClass ? g_fnGetClass(actObj) : nullptr;
+                activeItemNameIdx = ReadInt32(activeItemPtr, 0x20);
+                if (SameUe2ObjIdentity(activeItemPtr, activeItemCls, activeItemNameIdx,
+                                       ls.lastWeaponPtr, ls.lastWeaponClass, ls.lastWeaponNameIdx) &&
+                    !ls.weapon.empty()) {
                     activeWeapon = ls.weapon;
                 } else {
                     activeWeapon = FriendlyEquipmentName(actObj);
                     if (activeWeapon.empty()) activeWeapon = "Remington 700 Sniper rifle";
                 }
-                activeAmmo = ReadWeaponAmmoString(actObj);
+                activeAmmo = ReadWeaponAmmoString(actObj, nullptr, &activeInMagRounds, &hasActiveInMag);
             }
         } else if (g_cfg.recordLoadouts && !isDead && co.fnGetActiveItem) {
             if (CallPtrUFunc(reinterpret_cast<UObject*>(a), co.fnGetActiveItem, activeItemPtr) && IsValidPtr(activeItemPtr)) {
                 UObject* actObj = static_cast<UObject*>(activeItemPtr);
-                // Reuse cached weapon friendly name when pointer unchanged (zero UTF-8 alloc at 32 Hz!)
-                if (activeItemPtr == ls.lastWeaponPtr && !ls.weapon.empty()) {
+                activeItemCls = g_fnGetClass ? g_fnGetClass(actObj) : nullptr;
+                activeItemNameIdx = ReadInt32(activeItemPtr, 0x20);
+                // Reuse cached weapon friendly name ONLY when exact (ptr, UClass*, Name.Index) identity matches!
+                if (SameUe2ObjIdentity(activeItemPtr, activeItemCls, activeItemNameIdx,
+                                       ls.lastWeaponPtr, ls.lastWeaponClass, ls.lastWeaponNameIdx) &&
+                    !ls.weapon.empty()) {
                     activeWeapon = ls.weapon;
                 } else {
                     activeWeapon = FriendlyEquipmentName(actObj);
                 }
                 // Always read active weapon ammo at full sample rate (bullet-by-bullet even on 1200 RPM full-auto!)
-                activeAmmo = ReadWeaponAmmoString(actObj);
+                activeAmmo = ReadWeaponAmmoString(actObj, nullptr, &activeInMagRounds, &hasActiveInMag);
             } else {
                 activeItemPtr = nullptr;
             }
@@ -11069,12 +11667,27 @@ static void SampleWorldTick(ULevel* level) {
                     UObject* ammoObj = static_cast<UObject*>(ReadPtr(activeItemPtr, wco.offWepAmmo));
                     if (IsValidPtr(ammoObj)) {
                         UClass* ammoCls = g_fnGetClass(ammoObj);
-                        const auto& aco = GetClassOffsets(ammoCls);
-                        curAmmoClsName = aco.className;
-                        curAmmoFriendly = FriendlyEquipmentName(ammoObj);
-                        int32_t rr = -1;
-                        if (aco.fnRoundsRemaining && CallIntUFunc(ammoObj, aco.fnRoundsRemaining, rr)) {
-                            curRounds = rr;
+                        if (IsValidPtr(ammoCls)) {
+                            const auto& aco = GetClassOffsets(ammoCls);
+                            curAmmoClsName = aco.className;
+                            // Keyed by UClass* (never freed/recycled mid-round across PVP respawns!)
+                            auto anIt = g_ammoNameCache.find(ammoCls);
+                            if (anIt != g_ammoNameCache.end()) {
+                                curAmmoFriendly = anIt->second;
+                            } else {
+                                curAmmoFriendly = FriendlyEquipmentName(ammoObj);
+                                if (g_ammoNameCache.size() < 256) {
+                                    g_ammoNameCache.emplace(ammoCls, curAmmoFriendly);
+                                }
+                            }
+                            if (hasActiveInMag) {
+                                curRounds = activeInMagRounds;
+                            } else {
+                                int32_t rr = -1;
+                                if (aco.fnRoundsRemaining && CallIntUFunc(ammoObj, aco.fnRoundsRemaining, rr)) {
+                                    curRounds = rr;
+                                }
+                            }
                         }
                     }
                 }
@@ -11091,18 +11704,24 @@ static void SampleWorldTick(ULevel* level) {
                     if (iit != g_sess.ammoImpacts.end() && !iit->second.empty()) {
                         const int64_t nowQ = QpcNow();
                         const auto& lastImp = iit->second.back();
-                        if (QpcUs(nowQ - lastImp.qpc) <= 150000 && (!lastImp.wepPtr || lastImp.wepPtr == activeItemPtr)) {
+                        const bool sameImpWep = (!lastImp.wepPtr ||
+                            (lastImp.wepPtr == activeItemPtr &&
+                             (activeItemNameIdx < 0 || lastImp.wepNameIdx < 0 || lastImp.wepNameIdx == activeItemNameIdx)));
+                        if (QpcUs(nowQ - lastImp.qpc) <= 150000 && sameImpWep) {
                             sniperImpactPending = true;
                         }
                     }
                 }
 
-                if (ls.lastWeaponPtr == activeItemPtr || sniperImpactPending) {
-                    const bool nftFired = (ls.lastWeaponPtr == activeItemPtr) &&
+                const bool sameLastWeapon = SameUe2ObjIdentity(
+                    activeItemPtr, wcls, activeItemNameIdx,
+                    ls.lastWeaponPtr, ls.lastWeaponClass, ls.lastWeaponNameIdx);
+                if (sameLastWeapon || sniperImpactPending) {
+                    const bool nftFired = sameLastWeapon &&
                                           (curNft > 0.01f && ls.lastNextFireTime >= 0.0f && curNft > ls.lastNextFireTime + 0.005f);
-                    const bool ammoSpent = (ls.lastWeaponPtr == activeItemPtr) &&
+                    const bool ammoSpent = sameLastWeapon &&
                                            (curRounds >= 0 && ls.lastAmmoRounds > 0 && curRounds < ls.lastAmmoRounds);
-                    const bool sniperReloadEdge = (co.isSniperPawn && ls.lastWeaponPtr == activeItemPtr &&
+                    const bool sniperReloadEdge = (co.isSniperPawn && sameLastWeapon &&
                                                    curSniperReloading && !ls.sniperReloadingPrev);
                     const int32_t minGap = (effGadget == "pepper_spray") ? 450 : (co.isSniperPawn ? 120 : 45);
                     const bool sprayUse = (effGadget == "pepper_spray" && curUsing &&
@@ -11146,6 +11765,8 @@ static void SampleWorldTick(ULevel* level) {
 
                 ls.sniperReloadingPrev = curSniperReloading;
                 ls.lastWeaponPtr = activeItemPtr;
+                ls.lastWeaponClass = wcls;
+                ls.lastWeaponNameIdx = activeItemNameIdx;
                 ls.lastNextFireTime = curNft;
                 ls.lastAmmoRounds = curRounds;
 
@@ -11250,10 +11871,13 @@ static void SampleWorldTick(ULevel* level) {
 
                     // When switching to a QualifiedUseEquipment actor, immediately baseline any stale UseBeginTime
                     // already sitting on that actor (unless it was JUST written within <=0.25s while actively being used!).
-                    if (ls.qualifyLastSeenPtr != activeItemPtr) {
+                    if (!SameUe2ObjIdentity(activeItemPtr, wcls, activeItemNameIdx,
+                                            ls.qualifyLastSeenPtr, ls.qualifyLastSeenClass, ls.qualifyLastSeenNameIdx)) {
                         const bool justStartedNow = hasUbtProp && qUsed && !curInt && (curUbt > 0.01f) &&
                             (g_sess.lastLevelTimeSec > 0.01f && std::fabs(g_sess.lastLevelTimeSec - curUbt) < 0.25f);
                         ls.qualifyLastSeenPtr = activeItemPtr;
+                        ls.qualifyLastSeenClass = wcls;
+                        ls.qualifyLastSeenNameIdx = activeItemNameIdx;
                         ls.qualifyLastSeenUbt = justStartedNow ? -1.0f : curUbt;
                     }
 
@@ -11269,7 +11893,9 @@ static void SampleWorldTick(ULevel* level) {
 
                     // Close previous qualify action at the exact engine loop exit (BEFORE PlayEndQualify outro!)
                     if (ls.qualifyActive) {
-                        const bool equipChanged = (ls.qualifyEquipPtr != activeItemPtr);
+                        const bool equipChanged = !SameUe2ObjIdentity(
+                            activeItemPtr, wcls, activeItemNameIdx,
+                            ls.qualifyEquipPtr, ls.qualifyEquipClass, ls.qualifyEquipNameIdx);
                         const bool finishedByTime = (hasUbtProp && g_sess.lastLevelTimeSec > 0.01f && ls.qualifyBeginSec > 0.01f &&
                                                      g_sess.lastLevelTimeSec >= ls.qualifyBeginSec + ls.qualifyDurSec - 0.02f);
                         if (equipChanged || !qUsed || curInt || freshUbt || finishedByTime) {
@@ -11291,13 +11917,25 @@ static void SampleWorldTick(ULevel* level) {
                             aev.tx = ls.qualifyTx; aev.ty = ls.qualifyTy; aev.tz = ls.qualifyTz;
                             aev.hasEnd = true;
                             g_sess.arch->events.push_back(std::move(aev));
-                            if (!interrupted && ls.qualifyKind == "c2_disarm" && !ls.qualifyDoorId.empty()) {
-                                g_sess.lastC2DisarmMsByDoor[ls.qualifyDoorId] = tMs;
-                                g_sess.lastC2DisarmActorByDoor[ls.qualifyDoorId] = um.id;
+                            if (!interrupted && !ls.qualifyDoorId.empty()) {
+                                if (ls.qualifyKind == "c2_disarm") {
+                                    g_sess.lastC2DisarmMsByDoor[ls.qualifyDoorId] = tMs;
+                                    g_sess.lastC2DisarmActorByDoor[ls.qualifyDoorId] = um.id;
+                                } else if (ls.qualifyKind == "wedge_place") {
+                                    g_sess.lastWedgePlaceByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                                } else if (ls.qualifyKind == "wedge_remove") {
+                                    g_sess.lastWedgeRemoveByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                                } else if (ls.qualifyKind == "lockpick") {
+                                    g_sess.lastLockpickByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                                } else if (ls.qualifyKind == "c2_plant") {
+                                    g_sess.lastC2PlantByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                                }
                             }
                             ls.qualifyCompletedUbt = ls.qualifyBeginSec;
                             ls.qualifyActive = false;
                             ls.qualifyEquipPtr = nullptr;
+                            ls.qualifyEquipClass = nullptr;
+                            ls.qualifyEquipNameIdx = -1;
                             ls.qualifyStartEventIdx = static_cast<size_t>(-1);
                         }
                     }
@@ -11414,6 +12052,8 @@ static void SampleWorldTick(ULevel* level) {
 
                         ls.qualifyActive = true;
                         ls.qualifyEquipPtr = activeItemPtr;
+                        ls.qualifyEquipClass = wcls;
+                        ls.qualifyEquipNameIdx = activeItemNameIdx;
                         ls.qualifyBeginSec = (curUbt > 0.01f) ? curUbt : g_sess.lastLevelTimeSec;
                         ls.qualifyDurSec = dur;
                         ls.qualifyStartMs = tMs;
@@ -11444,9 +12084,12 @@ static void SampleWorldTick(ULevel* level) {
                 } else if (ls.qualifyActive) {
                     const int32_t elapsedMs = tMs - ls.qualifyStartMs;
                     bool prevInt = false;
-                    if (IsValidPtr(ls.qualifyEquipPtr) && g_fnGetClass) {
+                    if (IsValidPtr(ls.qualifyEquipPtr) && IsReadableRange(ls.qualifyEquipPtr, 0x48) && g_fnGetClass) {
                         UClass* pcls = g_fnGetClass(static_cast<const UObject*>(ls.qualifyEquipPtr));
-                        if (IsValidPtr(pcls)) {
+                        const int32_t pNameIdx = ReadInt32(ls.qualifyEquipPtr, 0x20);
+                        if (IsValidPtr(pcls) &&
+                            SameUe2ObjIdentity(ls.qualifyEquipPtr, pcls, pNameIdx,
+                                               ls.qualifyEquipPtr, ls.qualifyEquipClass, ls.qualifyEquipNameIdx)) {
                             const auto& pco = GetClassOffsets(pcls);
                             if (pco.offInterrupted >= 0 && pco.maskInterrupted) {
                                 prevInt = ReadBoolProp(ls.qualifyEquipPtr, pco.offInterrupted, pco.maskInterrupted);
@@ -11467,20 +12110,37 @@ static void SampleWorldTick(ULevel* level) {
                     aev.tx = ls.qualifyTx; aev.ty = ls.qualifyTy; aev.tz = ls.qualifyTz;
                     aev.hasEnd = true;
                     g_sess.arch->events.push_back(std::move(aev));
-                    if (!interrupted && ls.qualifyKind == "c2_disarm" && !ls.qualifyDoorId.empty()) {
-                        g_sess.lastC2DisarmMsByDoor[ls.qualifyDoorId] = tMs;
-                        g_sess.lastC2DisarmActorByDoor[ls.qualifyDoorId] = um.id;
-                        g_sess.forceInvRefresh = true;
-                    } else if (!interrupted && ls.qualifyKind == "wedge_remove") {
-                        g_sess.forceInvRefresh = true;
+                    if (!interrupted) {
+                        if (!ls.qualifyDoorId.empty()) {
+                            if (ls.qualifyKind == "c2_disarm") {
+                                g_sess.lastC2DisarmMsByDoor[ls.qualifyDoorId] = tMs;
+                                g_sess.lastC2DisarmActorByDoor[ls.qualifyDoorId] = um.id;
+                                g_sess.forceInvRefresh = true;
+                            } else if (ls.qualifyKind == "wedge_place") {
+                                g_sess.lastWedgePlaceByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                            } else if (ls.qualifyKind == "wedge_remove") {
+                                g_sess.lastWedgeRemoveByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                                g_sess.forceInvRefresh = true;
+                            } else if (ls.qualifyKind == "lockpick") {
+                                g_sess.lastLockpickByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                            } else if (ls.qualifyKind == "c2_plant") {
+                                g_sess.lastC2PlantByDoor[ls.qualifyDoorId] = {tMs, um.id};
+                            }
+                        } else if (ls.qualifyKind == "wedge_remove") {
+                            g_sess.forceInvRefresh = true;
+                        }
                     }
                     ls.qualifyCompletedUbt = ls.qualifyBeginSec;
                     ls.qualifyActive = false;
                     ls.qualifyEquipPtr = nullptr;
+                    ls.qualifyEquipClass = nullptr;
+                    ls.qualifyEquipNameIdx = -1;
                     ls.qualifyStartEventIdx = static_cast<size_t>(-1);
                 }
                 if (!wco.isQualifiedUse) {
                     ls.qualifyLastSeenPtr = nullptr;
+                    ls.qualifyLastSeenClass = nullptr;
+                    ls.qualifyLastSeenNameIdx = -1;
                     ls.qualifyLastSeenUbt = -1.0f;
                 }
             }
@@ -11500,9 +12160,17 @@ static void SampleWorldTick(ULevel* level) {
                 g_sess.arch->events.push_back(std::move(aev));
                 ls.qualifyActive = false;
                 ls.qualifyEquipPtr = nullptr;
+                ls.qualifyEquipClass = nullptr;
+                ls.qualifyEquipNameIdx = -1;
                 ls.qualifyStartEventIdx = static_cast<size_t>(-1);
             }
+            ls.qualifyLastSeenPtr = nullptr;
+            ls.qualifyLastSeenClass = nullptr;
+            ls.qualifyLastSeenNameIdx = -1;
+            ls.qualifyLastSeenUbt = -1.0f;
             ls.lastWeaponPtr = nullptr;
+            ls.lastWeaponClass = nullptr;
+            ls.lastWeaponNameIdx = -1;
             ls.lastNextFireTime = -1.0f;
             ls.lastAmmoRounds = -1;
             ls.throwWindupReleased = false;
@@ -11663,14 +12331,14 @@ static void SampleWorldTick(ULevel* level) {
         }
         // Queue living units with unresolved stung (bit 8 / refreshed), gas (bit 2), or pepper spray (bit 4)
         // for post-loop pure-memory disambiguation AFTER all shooters' shots, batons, and clouds for this tick are recorded!
-        if (!isDead && !isIncap && !co.isSniperPawn) {
+        if (canBeStunned) {
             const bool freshStunWindow = ((tMs - ls.stunStartMs) <= 650);
             const bool needStungFix =
-                anyStungNow && !stungGoalIsMeleeFlag &&
+                anyStungNow && !stungGoalIsMeleeFlag && !isStungRestart &&
                 (deferredStungRefresh ||
                  (playerStingWeaponEnum < 0 &&
                   ((!stungGoalHasGrenade && ls.activeStingKind == 0u && freshStunWindow) || stungRefreshed)));
-            const bool needGasFix = anyGasNow && !ls.activeGasIsPepperBall;
+            const bool needGasFix = anyGasNow && !ls.activeGasIsPepperBall && !isGasRestart;
             if (needStungFix || needGasFix || needPepperPostFix) {
                 postStunFixes.push_back({
                     um.id, emittedFrameIdx, loc, yawDeg, hp, flags, activeWeapon, activeAmmo, invStr,
@@ -11875,6 +12543,7 @@ static void SampleWorldTick(ULevel* level) {
                     if (mHit != nullptr) {
                         upgradedToMelee = true;
                         uls.activeStingKind = 4u;
+                        uls.lastImpactStingKind = 4u;
                         uls.stungIsMelee = true;
                         const uint32_t newMask = (uls.stunMask & ~(8u | 64u | 256u | 512u)) | 64u;
                         applyUpgradedStunMask(it, uls, newMask);
@@ -11983,6 +12652,7 @@ static void SampleWorldTick(ULevel* level) {
 
                 if (!upgradedToMelee && (bestKind == 1u || bestKind == 2u)) {
                     uls.activeStingKind = bestKind;
+                    uls.lastImpactStingKind = bestKind;
                     uls.stungIsMelee = false;
                     if (!bestActor.empty()) uls.lastStingActor = bestActor;
                     if (!bestWeapon.empty()) uls.lastStingWeapon = bestWeapon;
@@ -12043,6 +12713,7 @@ static void SampleWorldTick(ULevel* level) {
                 }
                 if (coveredByPepperBall && !coveredByCsGas) {
                     uls.activeGasIsPepperBall = true;
+                    uls.lastImpactGasIsPepperBall = true;
                     const uint32_t newMask = (uls.stunMask & ~2u) | 1024u;
                     applyUpgradedStunMask(it, uls, newMask);
                     emitPostNlHit("pepper_ball", pbActor, it.unitId, "Pepper-ball",
@@ -12481,7 +13152,7 @@ static void SampleWorldTick(ULevel* level) {
         };
         for (size_t eidx = 0; eidx < g_sess.arch->evidence.size(); ++eidx) {
             auto& ev = g_sess.arch->evidence[eidx];
-            if (ev.actorPtr && seenEvidence.find(ev.actorPtr) == seenEvidence.end()) {
+            if (ev.actorPtr && seenEvidence.find(PackActorIdentity(ev.actorPtr, ev.actorNameIdx)) == seenEvidence.end()) {
                 AActor* oldEv = ev.actorPtr;
                 ev.actorPtr = nullptr;
                 auto meit = g_sess.evidenceByPtr.find(oldEv);
@@ -12517,7 +13188,7 @@ static void SampleWorldTick(ULevel* level) {
     // Mark vanished projectiles inactive & erase freed AActor* from projByPtr so UE2 heap reuse NEVER drops a new throw!
     for (size_t pidx = 0; pidx < g_sess.arch->projectiles.size(); ++pidx) {
         auto& pr = g_sess.arch->projectiles[pidx];
-        if (pr.actorPtr && seenProjs.find(pr.actorPtr) == seenProjs.end()) {
+        if (pr.actorPtr && seenProjs.find(PackActorIdentity(pr.actorPtr, pr.actorNameIdx)) == seenProjs.end()) {
             AActor* oldPtr = pr.actorPtr;
             pr.actorPtr = nullptr;
             auto mpit = g_sess.projByPtr.find(oldPtr);
@@ -13323,9 +13994,10 @@ static void PollSwatProceduresRoe(AActor* levelInfo, const ClassOffsets& lco, in
                 AActor** vptrs = static_cast<AActor**>(vData);
                 for (int32_t k = 0; k < vCount; ++k) {
                     AActor* v = vptrs[k];
-                    if (!IsValidPtr(v)) continue;
-                    if (seen.find(v) != seen.end()) continue;
-                    seen.insert(v);
+                    if (!IsValidPtr(v) || !IsReadableRange(v, 0x28)) continue;
+                    const uint64_t vKey = PackActorIdentity(v, ReadInt32(v, 0x20));
+                    if (seen.find(vKey) != seen.end()) continue;
+                    seen.insert(vKey);
                     if (seedOnly) continue;
 
                     std::string vid = LookupActorUnitId(v);
@@ -13581,9 +14253,9 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                                       PendingFrSuspectFire& outPending,
                                       PendingTaserFire& outPendingTaser) {
     if (!g_sess.arch || !IsValidPtr(self) || !IsValidPtr(fn) || !g_fnGetName || !g_fnGetClass) return;
-    if (IsCurrentLevelChanging()) return;
 
-    // Ultra-fast 1st-character pre-filter (rejects ~88% of UE2 ProcessEvent traffic in 2 CPU cycles!)
+    // Ultra-fast 1st-character pre-filter (rejects ~88% of UE2 ProcessEvent traffic in 2 CPU cycles
+    // BEFORE touching LevelInfo or IsCurrentLevelChanging()!)
     const wchar_t* fnW = SafeGetNameW(reinterpret_cast<const UObject*>(fn));
     if (!fnW) return;
     const wchar_t c0 = fnW[0];
@@ -13664,6 +14336,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         _wcsicmp(fnW, L"PerformQuickRoundReset") == 0);
 
     if (isServerGiveItem || isGivenEquip || isClientSentRecv) {
+        if (IsCurrentLevelChanging()) return;
         g_sess.forceInvRefresh = true;
         return;
     }
@@ -13675,6 +14348,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         !isReactTased && !isReactAnyNl && !isTrapTrig && !isExecute && !isRoundEnd && !isRoundRestart) {
         return;
     }
+
+    if (IsCurrentLevelChanging()) return;
 
     UClass* objCls = g_fnGetClass(self);
     if (!IsValidPtr(objCls)) return;
@@ -13903,11 +14578,16 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         const auto& co = GetClassOffsets(objCls);
         if (co.isSwatEnemy) {
             AActor* hheModel = readFirstParmActor();
-            if (IsValidPtr(hheModel)) {
+            if (IsValidPtr(hheModel) && IsReadableRange(hheModel, 0x28)) {
                 auto eit = g_sess.evidenceByPtr.find(hheModel);
-                if (eit != g_sess.evidenceByPtr.end()) {
-                    const std::string enemyId = LookupActorUnitId(reinterpret_cast<AActor*>(self));
-                    MarkEvidenceReclaimed(eit->second, enemyId, tMs);
+                if (eit != g_sess.evidenceByPtr.end() && eit->second < g_sess.arch->evidence.size()) {
+                    const EvidenceSnapshot& ev = g_sess.arch->evidence[eit->second];
+                    UClass* hcls = g_fnGetClass ? g_fnGetClass(reinterpret_cast<const UObject*>(hheModel)) : nullptr;
+                    const int32_t hNameIdx = ReadInt32(hheModel, 0x20);
+                    if (ev.active && !IsEvidenceBindingStale(ev, hheModel, hcls, hNameIdx)) {
+                        const std::string enemyId = LookupActorUnitId(reinterpret_cast<AActor*>(self));
+                        MarkEvidenceReclaimed(eit->second, enemyId, tMs);
+                    }
                 }
             }
         }
@@ -14497,14 +15177,14 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         auto pit = g_sess.projByPtr.find(proj);
         if (pit != g_sess.projByPtr.end() && pit->second < g_sess.arch->projectiles.size()) {
             ProjectileTrack& pt = g_sess.arch->projectiles[pit->second];
-            if (pt.detonateMs >= 0) {
-                if (IsRecycledProjectilePtr(pt, proj, co, loc, tMs)) {
-                    // Genuine recycled heap address (different UObject::Name.Index) detonating a new throw!
-                    g_sess.projByPtr.erase(pit);
-                } else {
-                    // Same grenade instance (e.g. Ninebang bangs #2..#9 or duplicate Detonated call) -> ignore!
-                    return;
-                }
+            if (IsRecycledProjectilePtr(pt, proj, co, loc, tMs)) {
+                // Genuine recycled heap address (different UObject::Name.Index) detonating a brand-new throw!
+                pt.actorPtr = nullptr;
+                pt.active = false;
+                g_sess.projByPtr.erase(pit);
+            } else if (pt.detonateMs >= 0) {
+                // Same grenade instance (e.g. Ninebang bangs #2..#9 or duplicate Detonated call) -> ignore!
+                return;
             } else {
                 ReadProjectileSpecs(proj, co, pt);
                 EmitProjectileDetonation(pt, g_sess.level, proj, loc, tMs);
@@ -14606,13 +15286,9 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         const float effRad = (tr.kind == "alarm" || tr.kind == "flash") ? rawRad : EffectiveRwoBlastRadius(rawRad, trDropOff);
         ev.radius = effRad;
         if (tr.kind != "alarm") {
-            // If triggered via OnTriggeredByDoor on an attached door, ignore that opening door's DoorModel!
-            AActor* skipDoor = nullptr;
-            if (!tr.doorId.empty() && _wcsicmp(fnW, L"OnTriggeredByDoor") == 0) {
-                auto ldit = g_sess.liveDoors.find(tr.doorId);
-                if (ldit != g_sess.liveDoors.end()) skipDoor = ldit->second.actorPtr;
-            }
-            ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapActor, skipDoor,
+            // Never artificially skip the attached door's DoorModel: on frame-0 OnTriggeredByDoor instant detonations,
+            // DoorModel is still at 0 deg closed and Reaction_DamageRadius::DealDamage() strictly occludes foreign Zones!
+            ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapActor,
                                                         {tr.x, tr.y, tr.z}, effRad, 0.0f, 0.0f,
                                                         false, &ev.effZ, &ev.hasEffZ);
         }
@@ -14659,7 +15335,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             const uint8_t execDropOff = (co.offReactionDropOff >= 0) ? ReadByte(self, co.offReactionDropOff) : 1u;
             const float reachRad = EffectiveRwoBlastRadius(rad, execDropOff);
             bev.radius = reachRad;
-            bev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, owner, nullptr, loc, reachRad, 0.0f, 0.0f,
+            bev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, owner, loc, reachRad, 0.0f, 0.0f,
                                                          false, &bev.effZ, &bev.hasEffZ);
             g_sess.arch->events.push_back(std::move(bev));
             return;
@@ -14801,13 +15477,13 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
 
 static void HandleFarMoveActorAmmo(AActor* actor, float destX, float destY, float destZ) {
     if (!g_sess.arch || !g_sess.clockAnchored || !g_cfg.recordFireTracers) return;
-    if (IsCurrentLevelChanging()) return;
     if (!IsValidPtr(actor) || !g_fnGetClass) return;
     if (!std::isfinite(destX) || !std::isfinite(destY) || !std::isfinite(destZ)) return;
     UClass* cls = g_fnGetClass(reinterpret_cast<const UObject*>(actor));
     if (!IsValidPtr(cls)) return;
     const auto& co = GetClassOffsets(cls);
-    if (!co.isAmmo) return; // Fast-reject non-Ammunition actors in ~3ns
+    if (!co.isAmmo) return; // Fast-reject non-Ammunition actors in ~3ns BEFORE IsCurrentLevelChanging()
+    if (IsCurrentLevelChanging()) return;
 
     AActor* wep = (co.offOwner >= 0) ? static_cast<AActor*>(ReadPtr(actor, co.offOwner)) : nullptr;
     if (!IsValidPtr(wep)) return;
@@ -14829,7 +15505,7 @@ static void HandleFarMoveActorAmmo(AActor* actor, float destX, float destY, floa
     if (!vec.empty() && (QpcUs(nowQpc - vec.back().qpc) > 40000 || vec.size() >= 24)) {
         vec.clear();
     }
-    vec.push_back({nowQpc, CurRoundMs(), static_cast<void*>(wep), destX, destY, destZ});
+    vec.push_back({nowQpc, CurRoundMs(), static_cast<void*>(wep), ReadInt32(wep, 0x20), destX, destY, destZ});
 }
 
 static int32_t __attribute__((thiscall)) DetourFarMoveActor(

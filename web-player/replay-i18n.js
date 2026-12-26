@@ -538,9 +538,9 @@
     "实墙", "低矮/透视掩体", "楼梯/台阶", "关闭门", "上锁门",
     "打开/半开门(含开向与角度)", "破损门(可开关)", "破损门(不可互动)", "门板损毁",
     // 装置与目标 (15)
-    "门楔", "C2炸药", "门板/场景陷阱(爆/A警/F闪/C阔/N核)", "门框固定陷阱", "已排雷/拆弹/已收证物",
+    "门楔", "C2炸药", "门板/场景陷阱(爆/A警/F闪/C阔/N核)", "门框固定陷阱", "已拆陷阱/拆弹/已收证物",
     "已引爆/损毁(陷阱/易爆/证物)", "易爆物品", "未收证物", "公文包", "撤离点(VIP绿/抢劫金)",
-    "炸弹目标", "激光安保(红未解/绿已解)与开关", "阔剑触发区", "交互进度环(撬锁/C2/门楔/逮捕)", "治疗/排雷/拆弹进度环",
+    "炸弹目标", "激光安保(红未解/绿已解)与开关", "阔剑触发区", "交互进度环(撬锁/C2/门楔/逮捕)", "治疗/拆陷阱/拆弹进度环",
     // 道具与爆炸 (12)
     "闪光/九连闪", "催泪瓦斯", "烟雾弹", "震撼弹", "C2破门范围(致伤/震晕)",
     "自爆背心引爆", "RPG/破片/陷阱/易爆", "胡椒喷雾(扇)/胡椒球持续气雾",
@@ -725,6 +725,12 @@
     return m[g] || g || (isEn() ? "Gadget" : "道具");
   }
 
+  function trapGadgetLabel(g) {
+    if (g === "flash") return isEn() ? "Flash Trap" : "闪光陷阱";
+    if (g === "frag") return isEn() ? "Frag Grenade Trap" : "破片手雷陷阱";
+    return gadgetLabel(g);
+  }
+
   function transferItemLabel(weapon, gadget) {
     const raw = String(weapon || "").replace(/\s*[\(\[].*$/, "").trim();
     const g = String(gadget || "").toLowerCase();
@@ -832,7 +838,7 @@
       wedge_remove: { label: "拆门楔", color: "#ffe066" },
       cuff: { label: "逮捕", color: "#60a5fa" },
       bomb_defuse: { label: "拆弹", color: "#3ddc84" },
-      trap_disarm: { label: "排雷", color: "#3ddc84" },
+      trap_disarm: { label: "拆除陷阱", color: "#3ddc84" },
       toolkit: { label: "工具钳", color: "#38bdf8" },
       heal_self: { label: "治疗自己", color: "#3ddc84" },
       heal_other: { label: "治疗他人", color: "#2dd4bf" },
@@ -968,7 +974,7 @@
     if (tType === "door_c2_plant") return en ? { cls: "door", tag: "Plant C2", color: "#ff8787", text: `${a ? a + " " : ""}planted C2 on Door ${ev.door}` } : { cls: "door", tag: "布设C2", color: "#ff8787", text: `${a ? a + " " : ""}在门 ${ev.door} 安放 C2` };
     if (tType === "door_c2_remove") return en ? { cls: "door", tag: "Disarm C2", color: "#3ddc84", text: `${a ? a + " " : ""}disarmed C2 on Door ${ev.door}` } : { cls: "door", tag: "拆C2", color: "#3ddc84", text: `${a ? a + " " : ""}拆除了门 ${ev.door} 上的 C2` };
     if (tType === "door_wedge") return en ? { cls: "door", tag: "Wedge", color: "#ffd43b", text: `${a ? a + " " : ""}wedged Door ${ev.door}` } : { cls: "door", tag: "门楔", color: "#ffd43b", text: `${a ? a + " " : ""}楔住了门 ${ev.door}` };
-    if (tType === "door_unwedge") return en ? { cls: "door", tag: "Unwedge", color: "#ffe066", text: `Wedge removed from Door ${ev.door}` } : { cls: "door", tag: "拆楔", color: "#ffe066", text: `门 ${ev.door} 门楔被拆除` };
+    if (tType === "door_unwedge") return en ? { cls: "door", tag: "Unwedge", color: "#ffe066", text: a ? `${a} removed wedge from Door ${ev.door}` : `Wedge removed from Door ${ev.door}` } : { cls: "door", tag: "拆楔", color: "#ffe066", text: a ? `${a} 拆除了门 ${ev.door} 的门楔` : `门 ${ev.door} 门楔被拆除` };
     if (tType === "door_open") {
       const isPartial = (ev.text === "partial") || (typeof ev.angle === "number" && ev.angle > 1 && ev.angle < 60);
       if (en) {
@@ -981,7 +987,7 @@
       return { cls: "door", tag: "开门", color: "#ffa94d", text: `${a ? a + " " : ""}打开门 ${ev.door}` };
     }
     if (tType === "door_close") return en ? { cls: "door", tag: "Close", color: "#c9974c", text: `${a ? a + " " : ""}closed Door ${ev.door}` } : { cls: "door", tag: "关门", color: "#c9974c", text: `${a ? a + " " : ""}关闭门 ${ev.door}` };
-    if (tType === "door_unlock") return en ? { cls: "door", tag: "Unlock", color: "#f5b041", text: `Door ${ev.door} unlocked` } : { cls: "door", tag: "开锁", color: "#f5b041", text: `门 ${ev.door} 已解锁` };
+    if (tType === "door_unlock") return en ? { cls: "door", tag: "Unlock", color: "#f5b041", text: a ? `${a} unlocked Door ${ev.door}` : `Door ${ev.door} unlocked` } : { cls: "door", tag: "开锁", color: "#f5b041", text: a ? `${a} 解锁了门 ${ev.door}` : `门 ${ev.door} 已解锁` };
     if (tType === "grenade_detonate") {
       if (ev.gadget === "suicide_vest") return en ? { cls: "kill", tag: "Vest Blast", color: "#ff1744", text: `${a ? a + " " : ""}detonated suicide vest!` } : { cls: "kill", tag: "自爆引爆", color: "#ff1744", text: `${a ? a + " " : ""}引爆自爆背心！` };
       if (ev.gadget === "rpg") return en ? { cls: "kill", tag: "RPG Impact", color: "#ff4500", text: `${a ? a + " " : ""}RPG rocket detonated` } : { cls: "kill", tag: "RPG命中", color: "#ff4500", text: `${a ? a + " " : ""}RPG 火箭弹引爆` };
@@ -1000,21 +1006,22 @@
     if (tType === "trap_trigger") {
       if (en) {
         const where = ev.door ? `Door ${ev.door} ` : "";
-        if (ev.gadget === "alarm") return { cls: "door", tag: "Door Alarm", color: "#ffd43b", text: `${a ? a + " " : ""}triggered ${where}alarm trap` };
-        if (ev.gadget === "flash") return { cls: "nade", tag: "Flash Trap", color: "#a6f0ff", text: `${a ? a + " " : ""}triggered ${where}flash trap` };
+        if (ev.gadget === "alarm") return { cls: "door", tag: "Door Alarm", color: "#ffd43b", text: `${a ? a + " " : ""}triggered ${where}Alarm Trap` };
+        if (ev.gadget === "flash") return { cls: "nade", tag: "Flash Trap", color: "#a6f0ff", text: `${a ? a + " " : ""}triggered ${where}Flash Trap` };
         if (ev.gadget === "zone") return { cls: "kill", tag: "Zone Trip", color: "#ff7030", text: `${a ? a + " " : ""}entered Claymore/trap zone ${ev.text || ev.target || ""}` };
-        return { cls: "kill", tag: "Trap Blast", color: "#ff3b30", text: `${a ? a + " " : ""}triggered ${where}${gadgetLabel(ev.gadget)}!` };
+        return { cls: "kill", tag: "Trap Blast", color: "#ff3b30", text: `${a ? a + " " : ""}triggered ${where}${trapGadgetLabel(ev.gadget)}!` };
       }
       const where = ev.door ? `门 ${ev.door} ` : "";
       if (ev.gadget === "alarm") return { cls: "door", tag: "门警报", color: "#ffd43b", text: `${a ? a + " " : ""}触发了${where}警报陷阱（惊动周边）` };
       if (ev.gadget === "flash") return { cls: "nade", tag: "闪光陷阱", color: "#a6f0ff", text: `${a ? a + " " : ""}触发了${where}闪光陷阱` };
       if (ev.gadget === "zone") return { cls: "kill", tag: "触发警戒", color: "#ff7030", text: `${a ? a + " " : ""}进入阔剑/陷阱触发区 ${ev.text || ev.target || ""}` };
-      return { cls: "kill", tag: "陷阱引爆", color: "#ff3b30", text: `${a ? a + " " : ""}触发了${where}${gadgetLabel(ev.gadget)}！` };
+      return { cls: "kill", tag: "陷阱引爆", color: "#ff3b30", text: `${a ? a + " " : ""}触发了${where}${trapGadgetLabel(ev.gadget)}！` };
     }
     if (tType === "trap_disarm") {
+      const trapLbl = trapGadgetLabel(ev.gadget);
       return en
-        ? { cls: "obj", tag: "Disarmed", color: "#3ddc84", text: `${a ? a + " " : ""}safely disarmed ${ev.door ? `Door ${ev.door} ` : ""}${gadgetLabel(ev.gadget)}` }
-        : { cls: "obj", tag: "排雷成功", color: "#3ddc84", text: `${a ? a + " " : ""}安全拆除了${ev.door ? `门 ${ev.door} ` : ""}${gadgetLabel(ev.gadget)}` };
+        ? { cls: "obj", tag: "Disarmed", color: "#3ddc84", text: `${a ? a + " " : ""}safely disarmed ${ev.door ? `Door ${ev.door} ` : ""}${trapLbl}` }
+        : { cls: "obj", tag: "拆除陷阱", color: "#3ddc84", text: `${a ? a + " " : ""}安全拆除了${ev.door ? `门 ${ev.door} ` : ""}${trapLbl}` };
     }
     if (tType === "laser_disable") {
       return en
