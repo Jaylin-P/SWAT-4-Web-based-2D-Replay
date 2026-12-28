@@ -2019,6 +2019,12 @@
             inv = parseInv(row[10]);
             lastInvByUnit.set(id, inv);
           }
+          const leanVal = (fl & 16384) ? -1 : ((fl & 32768) ? 1 : 0);
+          const slVal = (fl & 262144) !== 0;
+          const rawHeadEnc = (fl >>> 19) & 0x1FF;
+          const headDeltaVal = slVal
+            ? (rawHeadEnc - 180)
+            : ((leanVal !== 0 && rawHeadEnc > 0) ? (rawHeadEnc - 180) : 0);
           unitTracks.get(id).push({
             t,
             x: Number(row[1]), y: Number(row[2]), z: Number(row[3]),
@@ -2038,10 +2044,10 @@
             running: (fl & 2048) !== 0,
             hasItem: (fl & 4096) !== 0,
             limping: (fl & 8192) !== 0,
-            lean: (fl & 16384) ? -1 : ((fl & 32768) ? 1 : 0),
+            lean: leanVal,
             tilt: (fl & 65536) ? -1 : ((fl & 131072) ? 1 : 0),
-            shoulderLook: (fl & 262144) !== 0,
-            headDelta: ((fl & 262144) !== 0) ? (((fl >>> 19) & 0x1FF) - 180) : 0,
+            shoulderLook: slVal,
+            headDelta: headDeltaVal,
             evacuated: (fl & 268435456) !== 0,
             stunMask: Number(row[7] || 0),
             weapon: row[8] || "",
@@ -3627,9 +3633,17 @@
       const x = s0.x + (s1.x - s0.x) * a;
       const y = s0.y + (s1.y - s0.y) * a;
       const z = s0.z + (s1.z - s0.z) * a;
-      const dyaw = ((s1.yaw - s0.yaw + 540) % 360) - 180;
-      const yaw = (s0.yaw + dyaw * a + 360) % 360;
       const cur = a < 0.99 ? s0 : s1;
+      const isLive0 = Boolean(s0.alive && !s0.incap && !s0.arrested);
+      const isLive1 = Boolean(s1.alive && !s1.incap && !s1.arrested);
+      const isLiveUnit = Boolean(cur.alive && !cur.incap && !cur.arrested);
+      const s0Lean = isLive0 ? (s0.lean || 0) : 0;
+      const s1Lean = isLive1 ? (s1.lean || 0) : 0;
+      const dyaw = ((s1.yaw - s0.yaw + 540) % 360) - 180;
+      // Hold locked body yaw whenever s0 is big-leaning and s1 exits or switches lean side (a < 0.99),
+      // including long stationary holds (>500ms), so the leaned-out body never drifts before retracting!
+      const holdExitLeanBody = (s0Lean !== 0 && s1Lean !== s0Lean && a < 0.99 && idx0 !== idx1);
+      const yaw = holdExitLeanBody ? ((s0.yaw + 360) % 360) : ((s0.yaw + dyaw * a + 360) % 360);
       let liveSquad = (pMeta.role === "sniper" || pMeta.role === "ai_ally")
         ? pMeta.squad
         : (pMeta.team === "swat"
@@ -3676,15 +3690,26 @@
           isRunning = false;
         }
       }
-      const isLiveUnit = Boolean(cur.alive && !cur.incap && !cur.arrested);
       const lean = isLiveUnit ? (cur.lean || 0) : 0;
       const tilt = isLiveUnit ? (cur.tilt || 0) : 0;
       const shoulderLook = isLiveUnit && Boolean(cur.shoulderLook);
-      let headDelta = shoulderLook ? (cur.headDelta || 0) : 0;
-      if (shoulderLook && s0.shoulderLook && s1.shoulderLook && idx0 !== idx1 && span <= 500) {
-        headDelta = (s0.headDelta || 0) + ((s1.headDelta || 0) - (s0.headDelta || 0)) * a;
+      const s0HasDelta = isLive0 && Boolean(s0.shoulderLook || s0Lean !== 0);
+      const s1HasDelta = isLive1 && Boolean(s1.shoulderLook || s1Lean !== 0);
+      const curHasDelta = isLiveUnit && (shoulderLook || lean !== 0);
+      const s0View = (s0.yaw + (s0HasDelta ? (s0.headDelta || 0) : 0) + 360) % 360;
+      const s1View = (s1.yaw + (s1HasDelta ? (s1.headDelta || 0) : 0) + 360) % 360;
+      let headDelta = curHasDelta ? (cur.headDelta || 0) : 0;
+      let viewYaw = (yaw + headDelta + 360) % 360;
+      if (idx0 !== idx1 && span <= 500) {
+        if (s0HasDelta && s1HasDelta && s0Lean === s1Lean) {
+          headDelta = (s0.headDelta || 0) + ((s1.headDelta || 0) - (s0.headDelta || 0)) * a;
+          viewYaw = (yaw + headDelta + 360) % 360;
+        } else if (s0HasDelta || s1HasDelta) {
+          const dView = ((s1View - s0View + 540) % 360) - 180;
+          viewYaw = (s0View + dView * a + 360) % 360;
+          headDelta = curHasDelta ? (((viewYaw - yaw + 540) % 360) - 180) : 0;
+        }
       }
-      const viewYaw = (yaw + headDelta + 360) % 360;
       out.push({
         id: pMeta.id,
         name: pMeta.name,

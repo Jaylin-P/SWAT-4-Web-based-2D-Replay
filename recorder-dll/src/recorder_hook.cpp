@@ -1257,7 +1257,7 @@ struct ClassOffsets {
     int32_t offSniperName = -1, offSniperRifle = -1, offSniperInitRot = -1;
     int32_t offSniperReloading = -1; uint32_t maskSniperReloading = 0;
     int32_t offThrowHeldTime = -1;
-    int32_t offLeanState = -1, offLeanAlpha = -1, offLWS = -1;
+    int32_t offLeanState = -1, offLeanLockedYaw = -1, offLeanAlpha = -1, offLWS = -1;
     int32_t offShoulderLook = -1; uint32_t maskShoulderLook = 0;
     int32_t offItemHolder = -1; // SmashAndGrabItemBase.Holder
     // SwatAI / SwatAICharacter live non-lethal stun tracking (zero ProcessEvent overhead!)
@@ -1993,6 +1993,7 @@ static const ClassOffsets& GetClassOffsets(UClass* cls) {
         }
         findProp(L"ThrowHeldTime", co.offThrowHeldTime);
         findProp(L"LeanState", co.offLeanState);
+        findProp(L"LeanLockedYaw", co.offLeanLockedYaw);
         findProp(L"LeanAlpha", co.offLeanAlpha);
         findProp(L"LWS", co.offLWS);
         findProp(L"bShoulderLook", co.offShoulderLook, &co.maskShoulderLook);
@@ -8714,6 +8715,7 @@ static FVector ComputeLeanedFireOrigin(ULevel* level, AActor* shooter, const Cla
     if (!IsValidPtr(shooter) || oco.isSniperPawn) return loc;
     int32_t dir = 0;
     float dist = 0.0f;
+    bool usedBigLean = false;
     if (oco.offLeanState >= 0) {
         const uint8_t ls = ReadByte(shooter, oco.offLeanState);
         const float la = (oco.offLeanAlpha >= 0) ? ReadFloat(shooter, oco.offLeanAlpha) : 1.0f;
@@ -8721,6 +8723,7 @@ static FVector ComputeLeanedFireOrigin(ULevel* level, AActor* shooter, const Cla
             dir = (ls == 1u) ? -1 : 1;
             const float effA = std::isfinite(la) ? std::max(0.35f, std::min(1.0f, la)) : 1.0f;
             dist = 44.0f * effA;
+            usedBigLean = true;
         }
     }
     if (dir == 0 && oco.offLWS >= 0) {
@@ -8733,7 +8736,11 @@ static FVector ComputeLeanedFireOrigin(ULevel* level, AActor* shooter, const Cla
     if (dir == 0 || dist < 1.0f) return loc;
 
     float bodyYawDeg = fallbackYawDeg;
-    if (oco.offRot >= 0) {
+    if (usedBigLean && oco.offLeanLockedYaw >= 0) {
+        // Engine APawn::ApplyLeanAlphaDelta computes lateral peek using Pawn.LeanLockedYaw (never rotated by ServerMove ViewYaw).
+        const int32_t lockedYaw = ReadInt32(shooter, oco.offLeanLockedYaw);
+        bodyYawDeg = static_cast<float>(lockedYaw & 65535) * (360.0f / 65536.0f);
+    } else if (oco.offRot >= 0) {
         const FRotator r = ReadRot(shooter, oco.offRot);
         bodyYawDeg = static_cast<float>(r.Yaw & 65535) * (360.0f / 65536.0f);
     }
@@ -11770,8 +11777,25 @@ static void SampleWorldTick(ULevel* level) {
         const bool shoulderLook = (!isDead && !isIncap && !arrested &&
                                    co.offShoulderLook >= 0 && co.maskShoulderLook &&
                                    ReadBoolProp(a, co.offShoulderLook, co.maskShoulderLook));
+        // True aim yaw: human players aim via Controller->Rotation.Yaw (ServerMove ViewYaw), while AI units rotate Pawn.Rotation.Yaw.
+        const float aimYawDeg = co.isSwatPlayer ? viewYawDeg : pawnYawDeg;
+        const bool hasAimDelta = (shoulderLook || leanState != 0u);
         int32_t headDeltaDeg = 0;
-        if (shoulderLook) {
+        if (leanState != 0u) {
+            // Verified in Engine.dll APawn::UpdateLeaning / ApplyLeanAlphaDelta:
+            // During big lean (LeanState != None), the leaning body axis stays locked on Pawn.LeanLockedYaw
+            // (even on dedicated servers where ServerMove overwrites Pawn.Rotation.Yaw to ViewYaw), while only
+            // weapon/view aim rotates in-place at the leaned-out position (including simultaneous bShoulderLook!).
+            yawDeg = (co.offLeanLockedYaw >= 0)
+                ? (static_cast<float>(ReadInt32(a, co.offLeanLockedYaw) & 65535) * (360.0f / 65536.0f))
+                : pawnYawDeg;
+            float dAim = aimYawDeg - yawDeg;
+            while (dAim > 180.0f) dAim -= 360.0f;
+            while (dAim < -180.0f) dAim += 360.0f;
+            headDeltaDeg = static_cast<int32_t>(std::lround(dAim * 0.5f)) * 2;
+            if (headDeltaDeg <= -180) headDeltaDeg = 180; // Keep encoded value in [2, 360] (never 0) for legacy replay compatibility!
+            if (headDeltaDeg > 180) headDeltaDeg = 180;
+        } else if (shoulderLook) {
             // Trust authentic engine Pawn.Rotation.Yaw (body) vs Controller.Rotation.Yaw (head/view):
             // - FRTE 12.24+ MP & Single-Player: ServerMove preserves Pawn.Rotation.Yaw while ViewYaw turns freely (<= +/-137.3 deg).
             // - Pre-12.24 FRTE MP: ServerMove rotates Pawn.Rotation.Yaw with ViewYaw (body & view turn together),
@@ -11781,10 +11805,8 @@ static void SampleWorldTick(ULevel* level) {
             while (dHead > 180.0f) dHead -= 360.0f;
             while (dHead < -180.0f) dHead += 360.0f;
             headDeltaDeg = static_cast<int32_t>(std::lround(dHead * 0.5f)) * 2;
-            if (headDeltaDeg < -180) headDeltaDeg = -180;
+            if (headDeltaDeg <= -180) headDeltaDeg = 180;
             if (headDeltaDeg > 180) headDeltaDeg = 180;
-        } else if (leanState != 0 && co.isSwatPlayer) {
-            yawDeg = viewYawDeg;
         }
 
         uint32_t flags = 0;
@@ -11806,8 +11828,8 @@ static void SampleWorldTick(ULevel* level) {
         if (leanState == 2u) flags |= 32768u;
         if (tiltState == 1u) flags |= 65536u;
         if (tiltState == 2u) flags |= 131072u;
-        if (shoulderLook) {
-            flags |= 262144u;
+        if (shoulderLook) flags |= 262144u;
+        if (hasAimDelta) {
             const uint32_t encHead = static_cast<uint32_t>(headDeltaDeg + 180) & 0x1FFu;
             flags |= (encHead << 19u);
         }
@@ -12020,7 +12042,7 @@ static void SampleWorldTick(ULevel* level) {
                         g_sess.recentMelees.erase(g_sess.recentMelees.begin());
                     }
                     if (g_sess.recentMelees.size() < 32) {
-                        g_sess.recentMelees.push_back({tMs, um.id, loc.X, loc.Y, loc.Z, yawDeg, wco.isMeleeTaserEquip, activeWeapon});
+                        g_sess.recentMelees.push_back({tMs, um.id, loc.X, loc.Y, loc.Z, aimYawDeg, wco.isMeleeTaserEquip, activeWeapon});
                     }
                 }
                 ls.lastMeleeStatus = curMeleeSt;
@@ -12084,7 +12106,7 @@ static void SampleWorldTick(ULevel* level) {
                         tev.actorId = um.id;
                         tev.gadget = effGadget;
                         tev.x = loc.X; tev.y = loc.Y; tev.z = loc.Z;
-                        tev.yawDeg = yawDeg; tev.hasYaw = true;
+                        tev.yawDeg = aimYawDeg; tev.hasYaw = true;
                         g_sess.arch->events.push_back(std::move(tev));
                     } else if (!windingUp && ls.throwWindupActive) {
                         ls.throwWindupActive = false;
@@ -12104,7 +12126,7 @@ static void SampleWorldTick(ULevel* level) {
                         rev.actorId = um.id;
                         rev.gadget = effGadget;
                         rev.x = loc.X; rev.y = loc.Y; rev.z = loc.Z;
-                        rev.yawDeg = yawDeg; rev.hasYaw = true;
+                        rev.yawDeg = aimYawDeg; rev.hasYaw = true;
                         g_sess.arch->events.push_back(std::move(rev));
                     }
                 } else {
@@ -14486,7 +14508,21 @@ static void EmitOfficerShout(AActor* officer, AActor* targetPawn, bool gunHint, 
     const FVector loc = ReadVec(officer, oco.offLoc);
     if (!std::isfinite(loc.X) || !std::isfinite(loc.Y)) return;
     const FRotator rot = ReadRot(officer, oco.offRot);
-    const float yawDeg = static_cast<float>(rot.Yaw & 65535) * (360.0f / 65536.0f);
+    float yawDeg = static_cast<float>(rot.Yaw & 65535) * (360.0f / 65536.0f);
+    // Prefer Controller->Rotation.Yaw for human players so shout wave arcs follow true aim during big lean / free-look!
+    if (oco.isSwatPlayer && oco.offController >= 0) {
+        AActor* ctrl = static_cast<AActor*>(ReadPtr(officer, oco.offController));
+        if (IsValidPtr(ctrl)) {
+            UClass* ccls = g_fnGetClass(reinterpret_cast<const UObject*>(ctrl));
+            if (IsValidPtr(ccls)) {
+                const auto& cco = GetClassOffsets(ccls);
+                if (cco.offRot >= 0) {
+                    const FRotator crot = ReadRot(ctrl, cco.offRot);
+                    yawDeg = static_cast<float>(crot.Yaw & 65535) * (360.0f / 65536.0f);
+                }
+            }
+        }
+    }
 
     ReplayEvent ev{};
     ev.tMs = tMs;
