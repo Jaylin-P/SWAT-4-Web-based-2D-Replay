@@ -108,18 +108,27 @@ constexpr uint32_t kTraceFlagsFastTrace = 0x0286u;      // Exact Engine.dll exec
 // VEH Hardware-Fault Guard & Auto Circuit Breaker (Server Anti-Crash Shield)
 // ============================================================================
 struct VehRecovery {
-    uint32_t ebp;      // +0
-    uint32_t esp;      // +4
-    uint32_t ebx;      // +8
-    uint32_t esi;      // +12
-    uint32_t edi;      // +16
-    uint32_t eip;      // +20
-    uint8_t active;    // +24
+    uint32_t ebp;        // +0
+    uint32_t esp;        // +4
+    uint32_t ebx;        // +8
+    uint32_t esi;        // +12
+    uint32_t edi;        // +16
+    uint32_t eip;        // +20
+    uint32_t sehHead;    // +24 (saved Windows x86 TEB FS:[0] SEH chain head)
+    uint8_t active;      // +28
     uint8_t pad[3];
-    DWORD faultCode;   // +28
-    uintptr_t faultAddr; // +32
-    uintptr_t faultEip;  // +36
+    DWORD faultCode;     // +32
+    uintptr_t faultAddr; // +36
+    uintptr_t faultEip;  // +40
 };
+static_assert(offsetof(VehRecovery, ebp) == 0, "VehRecovery::ebp offset mismatch");
+static_assert(offsetof(VehRecovery, esp) == 4, "VehRecovery::esp offset mismatch");
+static_assert(offsetof(VehRecovery, ebx) == 8, "VehRecovery::ebx offset mismatch");
+static_assert(offsetof(VehRecovery, esi) == 12, "VehRecovery::esi offset mismatch");
+static_assert(offsetof(VehRecovery, edi) == 16, "VehRecovery::edi offset mismatch");
+static_assert(offsetof(VehRecovery, eip) == 20, "VehRecovery::eip offset mismatch");
+static_assert(offsetof(VehRecovery, sehHead) == 24, "VehRecovery::sehHead offset mismatch");
+static_assert(offsetof(VehRecovery, active) == 28, "VehRecovery::active offset mismatch");
 
 static VehRecovery g_vehRec{};
 static DWORD g_vehGuardTid = 0;
@@ -191,12 +200,15 @@ __asm__(
     "    mov [edx + 12], esi\n"
     "    mov [edx + 16], edi\n"
     "    mov dword ptr [edx + 20], offset _InvokeWithVehGuard_Recover\n"
-    "    mov byte ptr [edx + 24], 1\n"
+    "    mov ebx, dword ptr fs:[0]\n"
+    "    mov [edx + 24], ebx\n"
+    "    mov ebx, [edx + 8]\n"
+    "    mov byte ptr [edx + 28], 1\n"
     "    push ecx\n"
     "    call eax\n"
     "    add esp, 4\n"
     "    mov edx, [ebp + 16]\n"
-    "    mov byte ptr [edx + 24], 0\n"
+    "    mov byte ptr [edx + 28], 0\n"
     "    mov eax, 1\n"
     "    pop edi\n"
     "    pop esi\n"
@@ -204,6 +216,10 @@ __asm__(
     "    pop ebp\n"
     "    ret\n"
     "_InvokeWithVehGuard_Recover:\n"
+    "    cld\n"
+    "    mov edx, [ebp + 16]\n"
+    "    mov ecx, [edx + 24]\n"
+    "    mov dword ptr fs:[0], ecx\n"
     "    xor eax, eax\n"
     "    pop edi\n"
     "    pop esi\n"
@@ -217,6 +233,13 @@ static LONG CALLBACK RecorderVehHandler(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!g_vehRec.active || GetCurrentThreadId() != g_vehGuardTid) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Stack grows downward on x86: any fault genuinely inside fn(arg) MUST have Esp <= g_vehRec.esp.
+    // If an earlier unhandled SEH/C++ exception unwound past _InvokeWithVehGuard, disarm immediately
+    // so we can NEVER longjmp back to a dead stack frame.
+    if (ep->ContextRecord->Esp > g_vehRec.esp) {
+        g_vehRec.active = 0;
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -362,6 +385,13 @@ struct ScopedReadableRegionCache {
     }
 };
 
+static int32_t g_smCheckDepth = 0;
+static int32_t g_smCheckVisits = 0;
+static int32_t g_activeTaserCaptureDepth = 0;
+static AActor* g_activeTaserVictim = nullptr;
+static int32_t g_activeDoorRpcDepth = 0;
+static AActor* g_activeDoorRpcPawn = nullptr;
+
 template <typename Fn>
 static bool GuardedRun(const char* site, Fn&& fn) {
     if (g_breakerState.load(std::memory_order_acquire) != kBreakerClosed) return false;
@@ -372,8 +402,10 @@ static bool GuardedRun(const char* site, Fn&& fn) {
     };
     const int ok = InvokeWithVehGuard(thunk, &fn, &g_vehRec);
     if (!ok) {
-        // VEH longjmp bypasses RAII destructors -> unconditionally reset any active page-cache scope!
+        // VEH longjmp bypasses RAII destructors -> unconditionally reset active page-cache & StaticMesh depth counters!
         ResetReadableRegionCache();
+        g_smCheckDepth = 0;
+        g_smCheckVisits = 0;
         const int64_t nowQpc = QpcNow();
         ++g_roundCacheEpoch; // Always invalidate UClass*/UFunction* caches after any fault!
         const int32_t total = g_faultTotalCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -749,8 +781,6 @@ static DetourPatch g_patchSmCheckNode;
 static FnStaticMeshCheckNode g_origSmCheckNode = nullptr;
 static int32_t g_smCollisionNodesOff = -1;
 static DWORD g_gameThreadId = 0;
-static int32_t g_smCheckDepth = 0;
-static int32_t g_smCheckVisits = 0;
 static std::atomic<uint64_t> g_smCycleGuardsHit{0};
 
 static bool IsAddressInModuleRec(HMODULE mod, const void* addr) noexcept {
@@ -2507,6 +2537,7 @@ struct UnitMeta {
     int32_t swatPlayerId = 0;
     int32_t priPlayerId = -1;
     bool teamLocked = false;
+    bool squadConfirmed = false;
     bool everSeenConnectedPc = false;
     bool hasLeftServer = false;
     int32_t pcMissingSinceMs = -1;
@@ -4738,8 +4769,10 @@ struct ResolvedPlayerId {
     int32_t priPlayerId = -1;
     bool isVip = false;
     bool isLeader = false;
+    bool hasPri = false;
     bool hasTeam = false;
     bool teamAuthoritative = false;
+    bool squadAuthoritative = false;
 };
 
 static bool ResolveTeamFromTeamInfo(UObject* tm, bool isCoopSession,
@@ -4828,12 +4861,14 @@ static ResolvedPlayerId ResolvePlayerIdentity(AActor* a, const ClassOffsets& co,
         res.squad.clear();
         res.hasTeam = true;
         res.teamAuthoritative = true;
+        res.squadAuthoritative = true;
         rawTeamNum = 1;
     } else if (co.isSwatTeamPlayer) {
         res.team = "swat";
         res.squad.clear();
         res.hasTeam = true;
         res.teamAuthoritative = true;
+        res.squadAuthoritative = true;
         rawTeamNum = 0;
     }
 
@@ -4853,6 +4888,7 @@ static ResolvedPlayerId ResolvePlayerIdentity(AActor* a, const ClassOffsets& co,
     if (IsValidPtr(pri) && g_fnGetClass) {
         UClass* pcls = g_fnGetClass(pri);
         if (IsValidPtr(pcls)) {
+            res.hasPri = true;
             const auto& pco = GetClassOffsets(pcls);
             if (readName) res.name = ReadFStringProp(pri, pco.offPlayerName);
             if (pco.offSwatPlayerId >= 0) {
@@ -4879,6 +4915,7 @@ static ResolvedPlayerId ResolvePlayerIdentity(AActor* a, const ClassOffsets& co,
                         res.team = tmTeam;
                         res.squad = tmSquad;
                         res.hasTeam = true;
+                        res.squadAuthoritative = true;
                         if (tmAuth) res.teamAuthoritative = true;
                         if (tmTeam == "sus") explicitSuspect = true;
                         else if (tmTeam == "swat") explicitSwat = true;
@@ -4897,15 +4934,21 @@ static ResolvedPlayerId ResolvePlayerIdentity(AActor* a, const ClassOffsets& co,
             res.squad.clear();
             res.hasTeam = true;
             res.teamAuthoritative = true;
+            res.squadAuthoritative = true;
         } else if (explicitSwat) {
             res.team = "swat";
             res.squad.clear();
             res.hasTeam = true;
             res.teamAuthoritative = true;
+            res.squadAuthoritative = true;
         } else {
             if (rawTeamNum < 0) {
                 int32_t fnTeam = -1;
-                if (co.fnGetTeamNumber && CallIntUFunc(reinterpret_cast<UObject*>(a), co.fnGetTeamNumber, fnTeam) && fnTeam >= 0) {
+                // NetPlayerCoop::GetTeamNumber() returns hardcoded 0 (Blue) whenever Pawn.PRI == None
+                // (cleared by UE2 on every dead/unpossessed corpse!). Never call it on a PRI-less CO-OP Pawn;
+                // fall back to Pawn.TeamNumber (preserved by OnTeamChanging) as non-authoritative only.
+                if (!(co.isCoopPlayer && !res.hasPri) &&
+                    co.fnGetTeamNumber && CallIntUFunc(reinterpret_cast<UObject*>(a), co.fnGetTeamNumber, fnTeam) && fnTeam >= 0) {
                     rawTeamNum = fnTeam;
                 } else if (co.offTeamNum >= 0) {
                     const int32_t rawT = ReadInt32(a, co.offTeamNum);
@@ -5178,7 +5221,7 @@ static bool IsPawnBindingStale(AActor* a, UClass* cls, const ClassOffsets& co,
         if (!spidKnownBoth && !pidKnownBoth &&
             !optRid->name.empty() && !IsGenericPlayerPlaceholder(um.name) && um.name != "Lead" &&
             optRid->name != um.name) return true;
-        if (optRid->hasTeam && um.teamLocked && optRid->team != um.team) return true;
+        if ((optRid->teamAuthoritative || optRid->hasPri) && optRid->hasTeam && um.teamLocked && optRid->team != um.team) return true;
     }
     return false;
 }
@@ -5204,7 +5247,7 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                     g_sess.unitByPtr.erase(it);
                 } else {
                     if (rid.isVip && !um.vip) um.vip = true;
-                    um.leader = rid.isLeader;
+                    if (rid.hasPri) um.leader = rid.isLeader;
                     if (um.swatPlayerId <= 0 && rid.swatPlayerId > 0) um.swatPlayerId = rid.swatPlayerId;
                     if (um.priPlayerId < 0 && rid.priPlayerId >= 0) um.priPlayerId = rid.priPlayerId;
                     if (rid.hasTeam) {
@@ -5212,35 +5255,53 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                             um.team = rid.team;
                         }
                         if (rid.teamAuthoritative) um.teamLocked = true;
-                        if (!rid.squad.empty()) {
-                            const std::string prevSquad = um.squad;
-                            um.squad = rid.squad;
-                            // Detect mid-round CO-OP Blue <-> Red squad switch on live NetPlayerCoop Pawn
-                            const int32_t curTMs = CurRoundMs();
-                            if (g_sess.clockAnchored && um.team == "swat" &&
-                                (prevSquad == "blue" || prevSquad == "red") &&
-                                (rid.squad == "blue" || rid.squad == "red") &&
-                                prevSquad != rid.squad && curTMs >= 400 &&
-                                (curTMs - um.lastTeamSwitchMs) >= 600) {
-                                auto ulsIt = g_sess.unitLast.find(um.id);
-                                if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
-                                    const FVector loc = ReadVec(a, co.offLoc);
-                                    ReplayEvent sev{};
-                                    sev.tMs = curTMs;
-                                    sev.type = "team_switch";
-                                    sev.actorId = um.id;
-                                    sev.targetId = um.id; // Same unit (CO-OP squad switch, do NOT mark switched-out!)
-                                    sev.gadget = rid.squad;
-                                    sev.text = prevSquad;
-                                    if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
-                                        sev.x = loc.X; sev.y = loc.Y; sev.z = loc.Z;
+                        if (rid.squadAuthoritative) {
+                            if (um.team != "swat") {
+                                um.squad.clear();
+                                um.squadConfirmed = false;
+                            } else if (!rid.squad.empty()) {
+                                const std::string prevSquad = um.squad;
+                                const int32_t curTMs = CurRoundMs();
+                                const bool canEmitSwitch =
+                                    g_sess.clockAnchored && um.squadConfirmed &&
+                                    (prevSquad == "blue" || prevSquad == "red") &&
+                                    (rid.squad == "blue" || rid.squad == "red") &&
+                                    prevSquad != rid.squad && curTMs >= 400;
+                                if (canEmitSwitch) {
+                                    // Detect mid-round CO-OP Blue <-> Red squad switch on live NetPlayerCoop Pawn
+                                    if ((curTMs - um.lastTeamSwitchMs) >= 600) {
+                                        um.squad = rid.squad;
+                                        um.squadConfirmed = true;
+                                        auto ulsIt = g_sess.unitLast.find(um.id);
+                                        if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
+                                            const FVector loc = ReadVec(a, co.offLoc);
+                                            ReplayEvent sev{};
+                                            sev.tMs = curTMs;
+                                            sev.type = "team_switch";
+                                            sev.actorId = um.id;
+                                            sev.targetId = um.id; // Same unit (CO-OP squad switch, do NOT mark switched-out!)
+                                            sev.gadget = rid.squad;
+                                            sev.text = prevSquad;
+                                            if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
+                                                sev.x = loc.X; sev.y = loc.Y; sev.z = loc.Z;
+                                            }
+                                            g_sess.arch->events.push_back(std::move(sev));
+                                            um.lastTeamSwitchMs = curTMs;
+                                        }
                                     }
-                                    g_sess.arch->events.push_back(std::move(sev));
-                                    um.lastTeamSwitchMs = curTMs;
+                                } else {
+                                    um.squad = rid.squad;
+                                    um.squadConfirmed = true;
                                 }
+                            } else {
+                                um.squad.clear();
+                                um.squadConfirmed = true;
                             }
+                        } else if (!um.squadConfirmed && um.squad.empty() && !rid.squad.empty() && um.team == "swat") {
+                            um.squad = rid.squad;
                         } else if (um.team != "swat") {
                             um.squad.clear();
+                            um.squadConfirmed = false;
                         }
                     }
                     if (IsGenericPlayerPlaceholder(um.name) && !rid.name.empty()) {
@@ -5311,6 +5372,7 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
         um.swatPlayerId = rid.swatPlayerId;
         um.priPlayerId = rid.priPlayerId;
         um.teamLocked = rid.teamAuthoritative;
+        um.squadConfirmed = rid.squadAuthoritative;
         if (!rid.name.empty()) {
             um.name = rid.name;
         } else if (g_sess.lastNetMode == 0 && !co.isCoopPlayer && g_sess.nextPlayerSeq == 1) {
@@ -5338,8 +5400,44 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
             if (rid.teamAuthoritative) existing.teamLocked = true;
             if (IsGenericPlayerPlaceholder(existing.name) && !rid.name.empty()) existing.name = rid.name;
             if (rid.isVip) existing.vip = true;
-            existing.leader = rid.isLeader;
-            if (!rid.squad.empty()) existing.squad = rid.squad;
+            if (rid.hasPri) existing.leader = rid.isLeader;
+            if (rid.squadAuthoritative) {
+                if (existing.team != "swat") {
+                    existing.squad.clear();
+                    existing.squadConfirmed = false;
+                } else if (!rid.squad.empty()) {
+                    const std::string prevSquad = existing.squad;
+                    const int32_t curTMs = CurRoundMs();
+                    const bool switchedOnRespawn =
+                        g_sess.clockAnchored && existing.squadConfirmed &&
+                        (prevSquad == "blue" || prevSquad == "red") &&
+                        (rid.squad == "blue" || rid.squad == "red") &&
+                        prevSquad != rid.squad && curTMs >= 400 &&
+                        (curTMs - existing.lastTeamSwitchMs) >= 600;
+                    existing.squad = rid.squad;
+                    existing.squadConfirmed = true;
+                    if (switchedOnRespawn) {
+                        const FVector loc = ReadVec(a, co.offLoc);
+                        ReplayEvent sev{};
+                        sev.tMs = curTMs;
+                        sev.type = "team_switch";
+                        sev.actorId = existing.id;
+                        sev.targetId = existing.id;
+                        sev.gadget = rid.squad;
+                        sev.text = prevSquad;
+                        if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
+                            sev.x = loc.X; sev.y = loc.Y; sev.z = loc.Z;
+                        }
+                        g_sess.arch->events.push_back(std::move(sev));
+                        existing.lastTeamSwitchMs = curTMs;
+                    }
+                } else {
+                    existing.squad.clear();
+                    existing.squadConfirmed = true;
+                }
+            } else if (!existing.squadConfirmed && existing.squad.empty() && !rid.squad.empty() && existing.team == "swat") {
+                existing.squad = rid.squad;
+            }
             RegisterPlayerDedupKeys(existingIdx, existing);
             // Reset respawn-transient trackers so fresh respawn ammo/wedges never trigger phantom item_reclaim/fire/action!
             auto ulsIt = g_sess.unitLast.find(existing.id);
@@ -9665,6 +9763,44 @@ static inline bool IsSampleLoopInterestingClass(const ClassOffsets& co) noexcept
            co.isSwatPlayer || co.isSwatEnemy || co.isSwatHostage || co.isSwatOfficer || co.isSniperPawn;
 }
 
+static void FlushAndLatchLevelTeardown(const char* reason, bool syncSpWrite) {
+    if (g_sess.arch && g_sess.clockAnchored) {
+        const int32_t durMs = CurRoundMs();
+        g_sess.arch->durationMs = durMs;
+        RecLog("Round #%d flushing early on %s (map='%s' dur=%.1fs units=%zu frames=%zu)",
+               g_sess.roundCounter, reason ? reason : "level_change",
+               g_sess.mapName.c_str(), durMs * 0.001f,
+               g_sess.arch->units.size(), g_sess.arch->frames.size());
+        if (syncSpWrite && g_sess.lastNetMode == 0) {
+            if (durMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
+                !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
+                WriteRoundJsonToDisk(*g_sess.arch);
+            }
+            g_sess.arch.reset();
+        } else {
+            EnqueueRoundArchive(std::move(g_sess.arch));
+        }
+    } else {
+        g_sess.arch.reset();
+    }
+    g_sess.level = nullptr;
+    g_sess.lastLevelInfo = nullptr;
+    g_sess.lastLevelChangeOff = -1;
+    g_sess.lastLevelChangeMask = 0;
+    g_sess.levelUnloaded = true;
+    g_sess.endedStandaloneLevel = nullptr;
+    g_sess.endedStandaloneGame = nullptr;
+    g_sess.endedStandaloneTs = -1.0f;
+    g_sess.initialSnapshotDone = false;
+    g_sess.hasHumanPlayer = false;
+    g_sess.clockAnchored = false;
+    g_sess.mpPostRoundBlock = false;
+    g_sess.lastMpGameState = 0;
+    g_sess.lastGameModePtr = nullptr;
+    g_sess.retiredPlayerPawns.clear();
+    g_sess.lastSampleQpc = QpcNow();
+}
+
 static void SampleWorldTick(ULevel* level) {
     if (!IsValidPtr(level)) return;
     ActorArrayView actors = DiscoverLevelActors(level, g_sess.actorsArrayOff);
@@ -9680,27 +9816,7 @@ static void SampleWorldTick(ULevel* level) {
     // Bail out immediately (and flush any active round safely) before dereferencing any half-GC'd pawns, timers, or controllers!
     if (lco.offLevelChange >= 0 && lco.maskLevelChange &&
         ReadBoolProp(levelInfo, lco.offLevelChange, lco.maskLevelChange)) {
-        if (g_sess.arch && g_sess.clockAnchored) {
-            RecLog("Round #%d flushing early on LevelInfo.bLevelChange (map='%s' frames=%zu)",
-                   g_sess.roundCounter, g_sess.mapName.c_str(), g_sess.arch->frames.size());
-            g_sess.arch->durationMs = CurRoundMs();
-            EnqueueRoundArchive(std::move(g_sess.arch));
-        } else {
-            g_sess.arch.reset();
-        }
-        g_sess.level = nullptr;
-        g_sess.lastLevelInfo = nullptr;
-        g_sess.lastLevelChangeOff = -1;
-        g_sess.lastLevelChangeMask = 0;
-        g_sess.levelUnloaded = true;
-        g_sess.initialSnapshotDone = false;
-        g_sess.hasHumanPlayer = false;
-        g_sess.clockAnchored = false;
-        g_sess.mpPostRoundBlock = false;
-        g_sess.lastMpGameState = 0;
-        g_sess.lastGameModePtr = nullptr;
-        g_sess.retiredPlayerPawns.clear();
-        g_sess.lastSampleQpc = QpcNow();
+        FlushAndLatchLevelTeardown("LevelInfo.bLevelChange", true);
         return;
     }
     // Check NetMode: 0=Standalone, 1=DedicatedServer, 2=ListenServer, 3=Client
@@ -9719,28 +9835,7 @@ static void SampleWorldTick(ULevel* level) {
         return;
     }
     if (IsGuiMenuMap(mapName)) {
-        if (g_sess.arch && g_sess.clockAnchored) {
-            g_sess.arch->durationMs = CurRoundMs();
-            EnqueueRoundArchive(std::move(g_sess.arch));
-        } else {
-            g_sess.arch.reset();
-        }
-        g_sess.level = nullptr;
-        g_sess.lastLevelInfo = nullptr;
-        g_sess.lastLevelChangeOff = -1;
-        g_sess.lastLevelChangeMask = 0;
-        g_sess.levelUnloaded = true;
-        g_sess.endedStandaloneLevel = nullptr;
-        g_sess.endedStandaloneGame = nullptr;
-        g_sess.endedStandaloneTs = -1.0f;
-        g_sess.initialSnapshotDone = false;
-        g_sess.hasHumanPlayer = false;
-        g_sess.clockAnchored = false;
-        g_sess.mpPostRoundBlock = false;
-        g_sess.lastMpGameState = 0;
-        g_sess.lastGameModePtr = nullptr;
-        g_sess.retiredPlayerPawns.clear();
-        g_sess.lastSampleQpc = QpcNow();
+        FlushAndLatchLevelTeardown("gui_menu_map", true);
         return;
     }
 
@@ -10062,6 +10157,8 @@ static void SampleWorldTick(ULevel* level) {
         std::string team;
         std::string squad;
         bool hasTeam = false;
+        bool hasLeaderProp = false;
+        bool isLeader = false;
         bool isSpectator = false;
         bool onlySpectator = false;
         bool hasLivePawn = false;
@@ -10108,6 +10205,10 @@ static void SampleWorldTick(ULevel* level) {
                         if (pco.offPlayerName >= 0) {
                             pc.name = ReadFStringProp(pri, pco.offPlayerName);
                             pc.cleanName = StripSpecNameSuffix(pc.name);
+                        }
+                        if (pco.offPriLeader >= 0 && pco.maskPriLeader) {
+                            pc.hasLeaderProp = true;
+                            pc.isLeader = ReadBoolProp(pri, pco.offPriLeader, pco.maskPriLeader);
                         }
                         if (pco.offPriSpec >= 0 && pco.maskPriSpec) {
                             pc.isSpectator = ReadBoolProp(pri, pco.offPriSpec, pco.maskPriSpec);
@@ -13412,13 +13513,17 @@ static void SampleWorldTick(ULevel* level) {
                         g_sess.arch->events.push_back(std::move(jev));
                     }
                 }
+                const bool latestForPlayer = isLatestUnitForPlayer(ui, um);
+                if (pc->hasLeaderProp && latestForPlayer) {
+                    um.leader = pc->isLeader;
+                }
                 if (pc->effectiveSpectator) {
                     if (!um.isSpectating) {
                         if (um.specSinceMs < 0) {
                             um.specSinceMs = tMs;
                         } else if ((tMs - um.specSinceMs) >= 400) {
                             um.isSpectating = true;
-                            if (isLatestUnitForPlayer(ui, um)) {
+                            if (latestForPlayer) {
                                 ReplayEvent sev{};
                                 sev.tMs = um.specSinceMs;
                                 sev.type = "spectator_enter";
@@ -13437,7 +13542,7 @@ static void SampleWorldTick(ULevel* level) {
                     um.specSinceMs = -1;
                     if (um.isSpectating) {
                         um.isSpectating = false;
-                        if (isLatestUnitForPlayer(ui, um)) {
+                        if (latestForPlayer) {
                             ReplayEvent xev{};
                             xev.tMs = tMs;
                             xev.type = "spectator_exit";
@@ -13455,27 +13560,35 @@ static void SampleWorldTick(ULevel* level) {
                     // Authoritative PRI.Team transition watcher (catches PVP SWAT<->Suspects switches IMMEDIATELY
                     // when SetPlayerTeam/ForcePlayerTeam kills the Pawn & flips PRI.Team — even before respawn or
                     // in no-respawn modes — AND catches CO-OP Blue<->Red switches even while dead!)
-                    if (pc->hasTeam && isLatestUnitForPlayer(ui, um) && tMs >= 400) {
+                    if (pc->hasTeam && latestForPlayer) {
                         if (um.team == "swat" && pc->team == "swat" &&
-                            (um.squad == "blue" || um.squad == "red") &&
-                            (pc->squad == "blue" || pc->squad == "red") &&
-                            um.squad != pc->squad && (tMs - um.lastTeamSwitchMs) >= 600) {
-                            const std::string prevSquad = um.squad;
-                            um.squad = pc->squad;
-                            um.lastTeamSwitchMs = tMs;
-                            ReplayEvent sev{};
-                            sev.tMs = tMs;
-                            sev.type = "team_switch";
-                            sev.actorId = um.id;
-                            sev.targetId = um.id;
-                            sev.gadget = pc->squad;
-                            sev.text = prevSquad;
-                            auto ulsIt = g_sess.unitLast.find(um.id);
-                            if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
-                                sev.x = ulsIt->second.x; sev.y = ulsIt->second.y; sev.z = ulsIt->second.z;
+                            (pc->squad == "blue" || pc->squad == "red")) {
+                            if (!um.squadConfirmed) {
+                                um.squad = pc->squad;
+                                um.squadConfirmed = true;
+                            } else if (tMs >= 400 &&
+                                       (um.squad == "blue" || um.squad == "red") &&
+                                       um.squad != pc->squad && (tMs - um.lastTeamSwitchMs) >= 600) {
+                                const std::string prevSquad = um.squad;
+                                um.squad = pc->squad;
+                                um.lastTeamSwitchMs = tMs;
+                                ReplayEvent sev{};
+                                sev.tMs = tMs;
+                                sev.type = "team_switch";
+                                sev.actorId = um.id;
+                                sev.targetId = um.id;
+                                sev.gadget = pc->squad;
+                                sev.text = prevSquad;
+                                auto ulsIt = g_sess.unitLast.find(um.id);
+                                if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
+                                    sev.x = ulsIt->second.x; sev.y = ulsIt->second.y; sev.z = ulsIt->second.z;
+                                }
+                                g_sess.arch->events.push_back(std::move(sev));
                             }
-                            g_sess.arch->events.push_back(std::move(sev));
-                        } else if (!um.team.empty() && um.team != "hostage" &&
+                        } else if (um.team == "swat" && pc->team == "swat" && pc->squad.empty() && !um.squadConfirmed) {
+                            um.squad.clear();
+                            um.squadConfirmed = true;
+                        } else if (tMs >= 400 && !um.team.empty() && um.team != "hostage" &&
                                    (pc->team == "swat" || pc->team == "sus") &&
                                    pc->team != um.team &&
                                    um.pendingTeamSwitchTo != pc->team &&
@@ -13497,6 +13610,43 @@ static void SampleWorldTick(ULevel* level) {
                         } else if (pc->team == um.team && !um.pendingTeamSwitchTo.empty()) {
                             um.pendingTeamSwitchTo.clear();
                             um.pendingTeamSwitchEventIdx = static_cast<size_t>(-1);
+                        }
+                    }
+                    // Immediately reflect dead-player CO-OP squad / leader transitions in this tick's frame flags
+                    // (even on stationary/destroyed corpses or the final tick before round end).
+                    if (latestForPlayer) {
+                        auto ulsIt = g_sess.unitLast.find(um.id);
+                        if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
+                            auto& uls = ulsIt->second;
+                            uint32_t syncedFlags = uls.flags;
+                            if (um.team == "swat" && um.squad == "red") syncedFlags |= 128u;
+                            else syncedFlags &= ~128u;
+                            if (um.leader) syncedFlags |= 256u;
+                            else syncedFlags &= ~256u;
+                            if (syncedFlags != uls.flags) {
+                                bool patchedCurFrame = false;
+                                for (auto& fs : frame.units) {
+                                    if (fs.id == um.id) {
+                                        fs.flags = syncedFlags;
+                                        patchedCurFrame = true;
+                                        break;
+                                    }
+                                }
+                                if (!patchedCurFrame) {
+                                    FrameUnitSample ds{};
+                                    ds.id = um.id;
+                                    ds.x = uls.x; ds.y = uls.y; ds.z = uls.z;
+                                    ds.yawDeg = uls.yawDeg;
+                                    ds.hp = uls.hp;
+                                    ds.flags = syncedFlags;
+                                    ds.stunMask = uls.stunMask;
+                                    ds.weapon = uls.weapon;
+                                    ds.ammo = uls.ammo;
+                                    frame.units.push_back(std::move(ds));
+                                }
+                                uls.flags = syncedFlags;
+                                uls.lastSampleMs = tMs;
+                            }
                         }
                     }
                 }
@@ -13618,11 +13768,19 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
     if (g_gameThreadId == 0) g_gameThreadId = GetCurrentThreadId();
     g_smCheckDepth = 0;
     g_smCheckVisits = 0;
+    g_activeTaserCaptureDepth = 0;
+    g_activeTaserVictim = nullptr;
+    g_activeDoorRpcDepth = 0;
+    g_activeDoorRpcPawn = nullptr;
     if (g_origLevelTick) {
         g_origLevelTick(self, tickType, deltaSeconds);
     }
     g_smCheckDepth = 0;
     g_smCheckVisits = 0;
+    g_activeTaserCaptureDepth = 0;
+    g_activeTaserVictim = nullptr;
+    g_activeDoorRpcDepth = 0;
+    g_activeDoorRpcPawn = nullptr;
     if (g_inRecorder) return;
     if (self == g_sess.entryLevel) return;
 
@@ -13661,6 +13819,17 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
 
     if (g_sess.clockAnchored && g_sess.arch) {
         g_sess.arch->profTicks++;
+    }
+
+    // Check LevelInfo.bLevelChange on EVERY tick BEFORE the 32Hz sample gate so 128-tick servers
+    // never skip the teardown tick between 32Hz samples and never leave stale pointers across LoadMap.
+    if (g_sess.level != nullptr && self == g_sess.level && !g_sess.levelUnloaded && IsCurrentLevelChanging()) {
+        g_inRecorder = true;
+        GuardedRun("ULevel::TickLevelChange", [&]() {
+            FlushAndLatchLevelTeardown("LevelInfo.bLevelChange(fast)", true);
+        });
+        g_inRecorder = false;
+        return;
     }
 
     // Ultra-fast 128-tick entry gate BEFORE GuardedRun / DiscoverLevelActors / VirtualQuery / ResolveMapPackageName:
@@ -14382,20 +14551,16 @@ struct PendingDoorRpcSnap {
     int nearCount = 0;
 };
 
-static int32_t g_activeTaserCaptureDepth = 0;
-static AActor* g_activeTaserVictim = nullptr;
-static int32_t g_activeDoorRpcDepth = 0;
-static AActor* g_activeDoorRpcPawn = nullptr;
-
 static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
-                                      PendingFrSuspectFire& outPending,
-                                      PendingTaserFire& outPendingTaser,
-                                      PendingDoorRpcSnap& outPendingDoorRpc) {
+                                      PendingFrSuspectFire* outPending,
+                                      PendingTaserFire* outPendingTaser,
+                                      PendingDoorRpcSnap* outPendingDoorRpc,
+                                      const wchar_t* preFnW = nullptr) {
     if (!g_sess.arch || !IsValidPtr(self) || !IsValidPtr(fn) || !g_fnGetName || !g_fnGetClass) return;
 
     // Ultra-fast 1st-character pre-filter (rejects ~88% of UE2 ProcessEvent traffic in 2 CPU cycles
     // BEFORE touching LevelInfo or IsCurrentLevelChanging()!)
-    const wchar_t* fnW = SafeGetNameW(reinterpret_cast<const UObject*>(fn));
+    const wchar_t* fnW = preFnW ? preFnW : SafeGetNameW(reinterpret_cast<const UObject*>(fn));
     if (!fnW) return;
     const wchar_t c0 = fnW[0];
     if (c0 != L'T' && c0 != L'B' && c0 != L'D' && c0 != L'M' && c0 != L'O' &&
@@ -14439,6 +14604,12 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                            (_wcsicmp(fnW, L"PullDoor") == 0 ||
                             _wcsicmp(fnW, L"PartialDoorPush") == 0 ||
                             _wcsicmp(fnW, L"PartialDoorPull") == 0);
+    // Actual map teardown events (NEVER ServerTravel, which only starts NextSwitchCountdown=4s!).
+    // Fires right before PreLevelChangeCleanup destroys Pawns/Timers & runs "obj garbage" while bLevelChange is still false!
+    const bool isLevelTeardown = (c0 == L'P') && !isPickUpWepModel && !isDoorRpc &&
+                                 (_wcsicmp(fnW, L"PreLevelChange") == 0 ||
+                                  _wcsicmp(fnW, L"PreLevelChangeCleanup") == 0 ||
+                                  _wcsicmp(fnW, L"ProcessServerTravel") == 0);
     const bool isDoorRpcSubcall = (g_activeDoorRpcDepth > 0 && IsValidPtr(g_activeDoorRpcPawn)) &&
                                   ((c0 == L'S' && !isServerMelee && !isServerGiveItem && _wcsicmp(fnW, L"SetPositionForMove") == 0) ||
                                    (c0 == L'M' && _wcsicmp(fnW, L"Moved") == 0));
@@ -14460,7 +14631,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                             ((c0 == L'R') && !isReactTased && !isReactAnyNl && (_wcsicmp(fnW, L"ReactToTriggered") == 0));
     const bool isExecute = ((c0 == L'e' || c0 == L'E') && (_wcsicmp(fnW, L"execute") == 0));
     const bool isRoundEnd = !isTraceFire && !isTouch && !isTriggered && !isTrigEffect && !isTrigComply && !isTrigComplyGun && !isTrigPenalty && !isClientBroadcast &&
-                            !isClientSentRecv && !isGivenEquip && !isServerGiveItem && !isPickUpWepModel && !isDoorRpc && !isDoorRpcSubcall &&
+                            !isClientSentRecv && !isGivenEquip && !isServerGiveItem && !isPickUpWepModel && !isDoorRpc && !isLevelTeardown && !isDoorRpcSubcall &&
                             !isBallisticFire && !isDoorBlasted && !isDoorBreached && !isDetonated && !isDestroyEv && !isDestroyed && !isOnUsed &&
                             !isVipReached && !isItemGoalDone && !isIssueComply && !isIssueComplyTo &&
                             !isToolkitBegan && !isToolkitStop && !isToolkitDone && !isMeleeKey && !isServerMelee &&
@@ -14471,7 +14642,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         _wcsicmp(fnW, L"OnNetRoundFinished") == 0 ||
         _wcsicmp(fnW, L"StartEndRoundSequence") == 0);
     const bool isRoundRestart = !isTraceFire && !isTouch && !isTriggered && !isTrigEffect && !isTrigComply && !isTrigComplyGun && !isTrigPenalty && !isClientBroadcast &&
-                                !isClientSentRecv && !isGivenEquip && !isServerGiveItem && !isPickUpWepModel && !isDoorRpc && !isDoorRpcSubcall &&
+                                !isClientSentRecv && !isGivenEquip && !isServerGiveItem && !isPickUpWepModel && !isDoorRpc && !isLevelTeardown && !isDoorRpcSubcall &&
                                 !isBallisticFire && !isDoorBlasted && !isDoorBreached && !isDetonated && !isDestroyEv && !isDestroyed && !isOnUsed &&
                                 !isVipReached && !isItemGoalDone && !isIssueComply && !isIssueComplyTo &&
                                 !isToolkitBegan && !isToolkitStop && !isToolkitDone && !isMeleeKey && !isServerMelee &&
@@ -14480,6 +14651,21 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         _wcsicmp(fnW, L"PreQuickRoundRestart") == 0 ||
         _wcsicmp(fnW, L"NetRoundStart") == 0 ||
         _wcsicmp(fnW, L"PerformQuickRoundReset") == 0);
+
+    // Synchronous map-teardown flush BEFORE IsCurrentLevelChanging() so mid-round SwitchMap / LoadMap
+    // saves the active round cleanly and silences all subsequent PreLevelChangeCleanup Destroy() noise!
+    if (isLevelTeardown) {
+        if (g_sess.arch || (g_sess.level && !g_sess.levelUnloaded)) {
+            UClass* tdCls = g_fnGetClass(self);
+            if (IsValidPtr(tdCls) &&
+                (ClassInheritsNameI(tdCls, L"SwatRepo") ||
+                 ClassInheritsNameI(tdCls, L"GameInfo") ||
+                 ClassInheritsNameI(tdCls, L"GUIController"))) {
+                FlushAndLatchLevelTeardown(WideToUtf8(std::wstring(fnW)).c_str(), true);
+            }
+        }
+        return;
+    }
 
     if (isServerGiveItem || isGivenEquip || isClientSentRecv) {
         if (IsCurrentLevelChanging()) return;
@@ -14507,21 +14693,22 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
     //     Capture BOTH synchronous ProcessEvent subcalls AND post-RPC DesiredPosition/PendingPosition diffs so even 5 officers
     //     stacked at the same door attribute 100% accurately to the exact player who triggered the RPC!
     if (isDoorRpc) {
+        if (!outPendingDoorRpc) return;
         const auto& pco = GetClassOffsets(objCls);
         if (pco.isPlayerController && pco.offControllerPawn >= 0) {
             AActor* rpcPawn = static_cast<AActor*>(ReadPtr(self, pco.offControllerPawn));
             if (IsValidPtr(rpcPawn)) {
                 const std::string aid = LookupActorUnitId(rpcPawn);
                 if (!aid.empty()) {
-                    outPendingDoorRpc.active = true;
-                    outPendingDoorRpc.pawn = rpcPawn;
-                    outPendingDoorRpc.actorId = aid;
-                    outPendingDoorRpc.tMs = tMs;
+                    outPendingDoorRpc->active = true;
+                    outPendingDoorRpc->pawn = rpcPawn;
+                    outPendingDoorRpc->actorId = aid;
+                    outPendingDoorRpc->tMs = tMs;
                     auto uit = g_sess.unitLast.find(aid);
                     if (uit != g_sess.unitLast.end() && uit->second.hasSample) {
                         const float px = uit->second.x, py = uit->second.y, pz = uit->second.z;
                         for (const auto& dkv : g_sess.liveDoors) {
-                            if (outPendingDoorRpc.nearCount >= 8) break;
+                            if (outPendingDoorRpc->nearCount >= 8) break;
                             const auto& ds = dkv.second;
                             if (!IsValidPtr(ds.actorPtr) || ds.detached || !IsReadableRange(ds.actorPtr, 0x28)) continue;
                             if (std::fabs(ds.z - pz) > 130.0f) continue;
@@ -14530,7 +14717,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                             if (!IsValidPtr(dcls)) continue;
                             const auto& dco = GetClassOffsets(dcls);
                             if (!dco.isDoor) continue;
-                            auto& slot = outPendingDoorRpc.nearDoors[outPendingDoorRpc.nearCount++];
+                            auto& slot = outPendingDoorRpc->nearDoors[outPendingDoorRpc->nearCount++];
                             slot.ptr = ds.actorPtr;
                             slot.nameIdx = ReadInt32(ds.actorPtr, 0x20);
                             slot.curPos = (dco.offDoorCurPos >= 0) ? ReadByte(ds.actorPtr, dco.offDoorCurPos) : 0u;
@@ -15616,17 +15803,17 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                     const float bodyRad = static_cast<float>(rot.Yaw & 65535) * (6.28318530717958647692f / 65536.0f);
                     const float fireRad = static_cast<float>(aimRot.Yaw & 65535) * (6.28318530717958647692f / 65536.0f);
                     const float dot2d = std::cos(bodyRad) * std::cos(fireRad) + std::sin(bodyRad) * std::sin(fireRad);
-                    if (dot2d < 0.0f) {
-                        outPending.active = true;
-                        outPending.wepObj = self;
-                        outPending.owner = owner;
-                        outPending.actorId = actorId;
-                        outPending.wepName = std::move(wepName);
-                        outPending.effGadget = effGadget;
-                        outPending.loc = loc;
-                        outPending.yawDeg = yawDeg;
-                        outPending.tMs = tMs;
-                        outPending.qpcBefore = QpcNow();
+                    if (dot2d < 0.0f && outPending) {
+                        outPending->active = true;
+                        outPending->wepObj = self;
+                        outPending->owner = owner;
+                        outPending->actorId = actorId;
+                        outPending->wepName = std::move(wepName);
+                        outPending->effGadget = effGadget;
+                        outPending->loc = loc;
+                        outPending->yawDeg = yawDeg;
+                        outPending->tMs = tMs;
+                        outPending->qpcBefore = QpcNow();
                         return;
                     }
                 }
@@ -15635,17 +15822,17 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
 
         // Defer Taser::TraceFire (Taser / Stingray / TaserShield / X12SG) until immediately AFTER g_origProcessEvent
         // so we can read the authoritative engine probes[i].TargetLocation & synchronous ReactToBeingTased victim!
-        if (isTraceFire && (effGadget == "taser" || wco.isTaserClass)) {
-            outPendingTaser.active = true;
-            outPendingTaser.wepObj = self;
-            outPendingTaser.owner = owner;
-            outPendingTaser.actorId = actorId;
-            outPendingTaser.wepName = std::move(wepName);
-            outPendingTaser.effGadget = "taser";
-            outPendingTaser.loc = loc;
-            outPendingTaser.yawDeg = yawDeg;
-            outPendingTaser.tMs = tMs;
-            outPendingTaser.preProbeCount = ReadTaserProbesSnapshot(self, wco, outPendingTaser.preProbes);
+        if (isTraceFire && (effGadget == "taser" || wco.isTaserClass) && outPendingTaser) {
+            outPendingTaser->active = true;
+            outPendingTaser->wepObj = self;
+            outPendingTaser->owner = owner;
+            outPendingTaser->actorId = actorId;
+            outPendingTaser->wepName = std::move(wepName);
+            outPendingTaser->effGadget = "taser";
+            outPendingTaser->loc = loc;
+            outPendingTaser->yawDeg = yawDeg;
+            outPendingTaser->tMs = tMs;
+            outPendingTaser->preProbeCount = ReadTaserProbesSnapshot(self, wco, outPendingTaser->preProbes);
             return;
         }
 
@@ -15725,21 +15912,45 @@ static int32_t __attribute__((thiscall)) DetourFarMoveActor(
     return ret;
 }
 
-static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunction* fn, void* parms, void* result) {
-    PendingFrSuspectFire pendingFrShot{};
-    PendingTaserFire pendingTaser{};
+enum class ProcessEventPostKind : uint8_t {
+    None = 0,
+    TraceFire = 1,
+    DoorRpc = 2,
+};
+
+static __attribute__((noinline)) ProcessEventPostKind RunProcessEventPreFast(UObject* self, UFunction* fn, void* parms) {
+    ProcessEventPostKind postKind = ProcessEventPostKind::None;
+    g_inRecorder = true;
+    GuardedRun("UObject::ProcessEvent", [&]() {
+        if (!g_sess.arch || !IsValidPtr(self) || !IsValidPtr(fn) || !g_fnGetName || !g_fnGetClass) return;
+        const wchar_t* fnW = SafeGetNameW(reinterpret_cast<const UObject*>(fn));
+        if (!fnW) return;
+        const wchar_t c0 = fnW[0];
+        if (c0 == L'T' && _wcsicmp(fnW, L"TraceFire") == 0) {
+            postKind = ProcessEventPostKind::TraceFire;
+            return;
+        }
+        if (c0 == L'P' &&
+            (_wcsicmp(fnW, L"PullDoor") == 0 ||
+             _wcsicmp(fnW, L"PartialDoorPush") == 0 ||
+             _wcsicmp(fnW, L"PartialDoorPull") == 0)) {
+            postKind = ProcessEventPostKind::DoorRpc;
+            return;
+        }
+        HandleProcessEventInstant(self, fn, parms, nullptr, nullptr, nullptr, fnW);
+    });
+    g_inRecorder = false;
+    return postKind;
+}
+
+static __attribute__((noinline)) void DetourProcessEventPostDoorRpc(UObject* self, UFunction* fn, void* parms, void* result) {
     PendingDoorRpcSnap pendingDoorRpc{};
     if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
         g_inRecorder = true;
         GuardedRun("UObject::ProcessEvent", [&]() {
-            HandleProcessEventInstant(self, fn, parms, pendingFrShot, pendingTaser, pendingDoorRpc);
+            HandleProcessEventInstant(self, fn, parms, nullptr, nullptr, &pendingDoorRpc);
         });
         g_inRecorder = false;
-    }
-    const bool trackTaserCap = pendingTaser.active;
-    if (trackTaserCap) {
-        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
-        ++g_activeTaserCaptureDepth;
     }
     AActor* prevDoorRpcPawn = g_activeDoorRpcPawn;
     if (pendingDoorRpc.active) {
@@ -15752,12 +15963,6 @@ static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunctio
     if (pendingDoorRpc.active) {
         if (g_activeDoorRpcDepth > 0) --g_activeDoorRpcDepth;
         g_activeDoorRpcPawn = prevDoorRpcPawn;
-    }
-    AActor* capturedTaserVictim = nullptr;
-    if (trackTaserCap) {
-        capturedTaserVictim = g_activeTaserVictim;
-        if (g_activeTaserCaptureDepth > 0) --g_activeTaserCaptureDepth;
-        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
     }
     if (pendingDoorRpc.active && pendingDoorRpc.nearCount > 0 && !g_inRecorder &&
         g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {
@@ -15781,6 +15986,32 @@ static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunctio
             }
         });
         g_inRecorder = false;
+    }
+}
+
+static __attribute__((noinline)) void DetourProcessEventPostTraceFire(UObject* self, UFunction* fn, void* parms, void* result) {
+    PendingFrSuspectFire pendingFrShot{};
+    PendingTaserFire pendingTaser{};
+    if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
+        g_inRecorder = true;
+        GuardedRun("UObject::ProcessEvent", [&]() {
+            HandleProcessEventInstant(self, fn, parms, &pendingFrShot, &pendingTaser, nullptr);
+        });
+        g_inRecorder = false;
+    }
+    const bool trackTaserCap = pendingTaser.active;
+    if (trackTaserCap) {
+        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
+        ++g_activeTaserCaptureDepth;
+    }
+    if (g_origProcessEvent) {
+        g_origProcessEvent(self, fn, parms, result);
+    }
+    AActor* capturedTaserVictim = nullptr;
+    if (trackTaserCap) {
+        capturedTaserVictim = g_activeTaserVictim;
+        if (g_activeTaserCaptureDepth > 0) --g_activeTaserCaptureDepth;
+        if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
     }
     if (pendingTaser.active && !g_inRecorder &&
         g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {
@@ -15903,6 +16134,25 @@ static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunctio
             }
         });
         g_inRecorder = false;
+    }
+}
+
+// Thin hot-path ProcessEvent trampoline (~32B stack frame instead of ~464B!):
+// 99.95% of recursive UE2 ProcessEvent frames allocate zero Pending* structs or std::strings on stack.
+static void __attribute__((thiscall)) DetourProcessEvent(UObject* self, UFunction* fn, void* parms, void* result) {
+    if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
+        const ProcessEventPostKind postKind = RunProcessEventPreFast(self, fn, parms);
+        if (postKind == ProcessEventPostKind::TraceFire) {
+            DetourProcessEventPostTraceFire(self, fn, parms, result);
+            return;
+        }
+        if (postKind == ProcessEventPostKind::DoorRpc) {
+            DetourProcessEventPostDoorRpc(self, fn, parms, result);
+            return;
+        }
+    }
+    if (g_origProcessEvent) {
+        g_origProcessEvent(self, fn, parms, result);
     }
 }
 

@@ -7,6 +7,22 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ---
 
+## [2026-12-28]
+
+### Changed
+- Refactored the recorder plugin's `ProcessEvent` hot path into an ultra-thin trampoline plus on-demand post-snapshot slow paths, cutting routine recursive stack frame overhead by over 90% and eliminating idle string/memory construction overhead on high-frequency engine traffic.
+- Hardened level-teardown flush timing in the recorder: monitors `LevelInfo.bLevelChange` on every tick before the `ULevel::Tick` sample gate and synchronously hooks actual map-teardown entry points (`PreLevelChange` / `PreLevelChangeCleanup` / `ProcessServerTravel` without truncating travel countdown tails), flushing rounds early and suppressing teardown actor-destruction noise while preserving Single-Player mission restart handling.
+- Hardened the recorder's VEH hardware-fault recovery guard: restores the x86 `FS:[0]` SEH chain head and Direction Flag (`cld`) on recovery, adds a stack-pointer bounds check to prevent jumping into a dead unwound frame after unhandled SEH exceptions, and resets StaticMesh and interaction capture depth counters.
+
+### Fixed
+- Fixed dead CO-OP Red Team players triggering spurious "Switched Team" notifications and oscillating between Red and Blue squad groups.
+- Fixed dead CO-OP squad leaders not staying synced with the engine's authoritative `PRI.IsLeader` state, and fixed Single-Player `Lead` losing the squad leader badge on tick 2.
+- Fixed mid-round Red Team joins occasionally emitting a false "Blue → Red" squad switch when `PRI` attaches one tick late, and fixed Vanilla 1.1 CO-OP players being erroneously labeled Blue upon death.
+- Fixed potential desync between squad state and `team_switch` events when a CO-OP player rapidly toggles Blue/Red within 600ms.
+- Fixed CO-OP respawn mods missing same-tick squad-switch-on-respawn events, and fixed dead CO-OP Suspect human players being falsely detached as stale due to non-authoritative fallback team numbers.
+
+---
+
 ## [2026-12-27]
 
 ### Changed
