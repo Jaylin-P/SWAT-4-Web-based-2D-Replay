@@ -23,6 +23,8 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 - Fixed FRTE free-look (`bShoulderLook`) displaying incorrect body orientation when the recorder fabricated a body-yaw lock in scenarios where body and view yaw were not decoupled.
 - Fixed door-mounted frag traps losing their BSP zone (`Region.ZoneNumber`) upon immediate post-detonation destruction, causing blast coverage to be erroneously clipped into a tiny invisible sliver.
 - Fixed aiming during big lean (`LeanState`) swinging the leaned-out body icon around the foot anchor instead of keeping the lean axis locked on `LeanLockedYaw` and rotating only the vision cone in place (with full compatibility for simultaneous big lean + free-look, AI cover leans, and legacy replays).
+- Fixed consecutive team switches dropping subsequent switch events (such as PVP dead-wait back-and-forth switches or rapid CO-OP Blue/Red toggles) and leaving the "Switched" sidebar badge active after returning to the original team.
+- Fixed big-lean visual offset being shorter than the engine's `LeanHorizontalDistance` (`44 UU`) and units killed or incapacitated while leaning snapping back behind cover on the death frame instead of remaining at their leaned-out fall position until respawn/revival.
 
 ---
 

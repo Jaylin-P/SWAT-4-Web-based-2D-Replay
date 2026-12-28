@@ -2098,12 +2098,47 @@
 
     // Sanitize maxHp for legacy replays where SWAT4's negative-damage pipebomb bug overhealed Pawn.Health
     // above initial spawn HP (e.g. 228/315), causing full-HP units to display half-empty HP bars from t=0.
+    // Also precompute per-sample lean-fall state (fallLean/fallTilt/fallYaw) so units killed or incapacitated
+    // while leaning remain at their leaned-out fall position until respawn/revive instead of snapping back behind cover.
     for (const p of players) {
       const tr = unitTracks.get(p.id);
       if (!tr || !tr.length) continue;
       const firstAlive = tr.find(s => s.alive && s.hp > 0);
       if (firstAlive && firstAlive.hp > 0 && p.maxHp > firstAlive.hp) {
         p.maxHp = firstAlive.hp;
+      }
+      let curFall = null;
+      for (let i = 0; i < tr.length; i++) {
+        const s = tr[i];
+        const isLive = Boolean(s.alive && !s.incap && !s.arrested);
+        if (isLive || s.arrested) {
+          curFall = null;
+        } else if (i > 0) {
+          const prev = tr[i - 1];
+          const prevLive = Boolean(prev.alive && !prev.incap && !prev.arrested);
+          if (prevLive) {
+            const fLean = prev.lean || s.lean || 0;
+            const fTilt = prev.tilt || s.tilt || 0;
+            if ((fLean !== 0 || fTilt !== 0) &&
+                Math.hypot(s.x - prev.x, s.y - prev.y) <= 18 &&
+                Math.abs(s.z - prev.z) <= 45) {
+              // Big lean uses prev.yaw (locked LeanLockedYaw + matches holdExitLeanBody);
+              // small-lean-only uses death-frame s.yaw for 0-degree continuity.
+              const fYaw = (fLean !== 0 && prev.lean !== 0) ? prev.yaw : s.yaw;
+              curFall = { lean: fLean, tilt: fTilt, yaw: fYaw, footX: s.x, footY: s.y, footZ: s.z };
+            } else {
+              curFall = null;
+            }
+          } else if (curFall) {
+            if (Math.hypot(s.x - curFall.footX, s.y - curFall.footY) > 18 ||
+                Math.abs(s.z - curFall.footZ) > 45) {
+              curFall = null;
+            }
+          }
+        }
+        s.fallLean = curFall ? curFall.lean : 0;
+        s.fallTilt = curFall ? curFall.tilt : 0;
+        s.fallYaw = curFall ? curFall.yaw : s.yaw;
       }
     }
 
@@ -3728,6 +3763,9 @@
         limping: Boolean(cur.limping),
         lean,
         tilt,
+        fallLean: isLiveUnit ? 0 : (cur.fallLean || 0),
+        fallTilt: isLiveUnit ? 0 : (cur.fallTilt || 0),
+        fallYaw: (typeof cur.fallYaw === "number") ? cur.fallYaw : yaw,
         shoulderLook,
         headDelta,
         viewYaw,
@@ -4502,7 +4540,14 @@
         } else {
           respawnStart = ev.t;
         }
-        if (ev.actor && ev.target !== ev.actor) {
+        if (ev.actor && ev.target === ev.actor && (ev.gadget === "swat" || ev.gadget === "sus")) {
+          // Player switched back to this unit's original team while dead (before spawning an opposing-team Pawn):
+          // immediately clear the pending [已换边] badge so consecutive PVP dead-wait switches stay accurate!
+          const actorMeta = state.replay.playerMap ? state.replay.playerMap.get(ev.actor) : null;
+          if (!actorMeta || actorMeta.team === ev.gadget) {
+            switchedOutUnits.delete(ev.actor);
+          }
+        } else if (ev.actor && ev.target !== ev.actor) {
           // If player switched while dead (target empty), then switched back and respawned on their original team, clear switched-out badge on respawn
           const actorRejoinedMs = !ev.target ? findNextAliveMs(ev.actor, ev.t + 600) : -1;
           if (!ev.target && actorRejoinedMs >= 0 && tMs >= actorRejoinedMs) {
@@ -5835,7 +5880,7 @@
       ctx.closePath();
     };
 
-    // 3c. 预计算本帧所有单位的立足点与侧身/侧头实际探出位置，确保开火弹道线、喷雾、电击与单位渲染像素级对齐
+    // 3c. 预计算本帧所有单位的立足点与侧身/侧头实际探出位置（含大侧身/侧头阵亡倒地保留），确保弹道、受击与单位渲染像素级对齐
     const playerVisualMap = new Map();
     for (const pl of players) {
       const footPt = worldToMapPx(pl.x, pl.y);
@@ -5845,27 +5890,36 @@
       const leanDir = isAliveActive ? (pl.lean || 0) : 0;
       const tiltDir = isAliveActive ? (pl.tilt || 0) : 0;
       const hasPeek = (leanDir !== 0 || tiltDir !== 0);
-      const rightX = -Math.sin(bodyRad), rightY = Math.cos(bodyRad);
+      const fallLeanDir = !isAliveActive ? (pl.fallLean || 0) : 0;
+      const fallTiltDir = !isAliveActive ? (pl.fallTilt || 0) : 0;
+      const hasFallLean = (fallLeanDir !== 0 || fallTiltDir !== 0);
+      const effLeanDir = hasPeek ? leanDir : fallLeanDir;
+      const effTiltDir = hasPeek ? tiltDir : fallTiltDir;
+      const effLeanRad = hasPeek
+        ? bodyRad
+        : (((typeof pl.fallYaw === "number" ? pl.fallYaw : pl.yaw) * Math.PI) / 180);
+      const rightX = -Math.sin(effLeanRad), rightY = Math.cos(effLeanRad);
       let signedLeanPx = 0;
-      if (leanDir !== 0) {
-        const extra = (tiltDir === leanDir) ? 1.15 : 1.0;
-        signedLeanPx = leanDir * Math.max(9.5, 36 * scMap) * extra;
-      } else if (tiltDir !== 0) {
-        signedLeanPx = tiltDir * Math.max(5.5, 18 * scMap);
+      if (effLeanDir !== 0) {
+        const extra = (effTiltDir === effLeanDir) ? 1.15 : 1.0;
+        // Match SWAT4 SwatPawn.ini LeanHorizontalDistance = 44.0 UU (and recorder ComputeLeanedFireOrigin = 44.0f)
+        signedLeanPx = effLeanDir * Math.max(9.5, 44 * scMap) * extra;
+      } else if (effTiltDir !== 0) {
+        signedLeanPx = effTiltDir * Math.max(5.5, 18 * scMap);
       }
-      const drawPt = hasPeek
+      const drawPt = (hasPeek || hasFallLean)
         ? { x: footPt.x + rightX * signedLeanPx, y: footPt.y + rightY * signedLeanPx }
         : footPt;
       pl._drawPt = drawPt;
       playerVisualMap.set(pl.id, {
-        pl, footPt, drawPt, bodyRad, viewRad, isAliveActive, leanDir, tiltDir, hasPeek,
+        pl, footPt, drawPt, bodyRad, viewRad, isAliveActive, leanDir, tiltDir, hasPeek, hasFallLean,
         flIdx: getUnitFloorIdx(pl),
       });
     }
     const resolveFireOriginPx = (ev, wx, wy, wz) => {
       const rawPt = worldToMapPx(wx, wy);
       const vis = ev && ev.actor ? playerVisualMap.get(ev.actor) : null;
-      if (vis && vis.hasPeek && vis.flIdx === getFloorIndexForZ(wz, wx, wy, vis.pl.crouch ? 56 : 72)) {
+      if (vis && (vis.hasPeek || vis.hasFallLean) && vis.flIdx === getFloorIndexForZ(wz, wx, wy, vis.pl.crouch ? 56 : 72)) {
         if (Math.hypot(wx - vis.pl.x, wy - vis.pl.y) <= 68) {
           return vis.drawPt;
         }

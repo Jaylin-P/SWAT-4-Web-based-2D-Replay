@@ -5270,7 +5270,7 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                                     prevSquad != rid.squad && curTMs >= 400;
                                 if (canEmitSwitch) {
                                     // Detect mid-round CO-OP Blue <-> Red squad switch on live NetPlayerCoop Pawn
-                                    if ((curTMs - um.lastTeamSwitchMs) >= 600) {
+                                    if ((curTMs - um.lastTeamSwitchMs) >= 120) {
                                         um.squad = rid.squad;
                                         um.squadConfirmed = true;
                                         auto ulsIt = g_sess.unitLast.find(um.id);
@@ -5414,7 +5414,7 @@ static size_t EnsureUnitRegistered(AActor* a, const ClassOffsets& co) {
                         (prevSquad == "blue" || prevSquad == "red") &&
                         (rid.squad == "blue" || rid.squad == "red") &&
                         prevSquad != rid.squad && curTMs >= 400 &&
-                        (curTMs - existing.lastTeamSwitchMs) >= 600;
+                        (curTMs - existing.lastTeamSwitchMs) >= 120;
                     existing.squad = rid.squad;
                     existing.squadConfirmed = true;
                     if (switchedOnRespawn) {
@@ -13587,6 +13587,8 @@ static void SampleWorldTick(ULevel* level) {
                             um.specSinceMs = tMs;
                         } else if ((tMs - um.specSinceMs) >= 400) {
                             um.isSpectating = true;
+                            um.pendingTeamSwitchTo.clear();
+                            um.pendingTeamSwitchEventIdx = static_cast<size_t>(-1);
                             if (latestForPlayer) {
                                 ReplayEvent sev{};
                                 sev.tMs = um.specSinceMs;
@@ -13623,16 +13625,38 @@ static void SampleWorldTick(ULevel* level) {
                     }
                     // Authoritative PRI.Team transition watcher (catches PVP SWAT<->Suspects switches IMMEDIATELY
                     // when SetPlayerTeam/ForcePlayerTeam kills the Pawn & flips PRI.Team — even before respawn or
-                    // in no-respawn modes — AND catches CO-OP Blue<->Red switches even while dead!)
+                    // in no-respawn modes, including consecutive back-and-forth switches while dead — AND catches
+                    // CO-OP Blue<->Red switches even while dead!)
                     if (pc->hasTeam && latestForPlayer) {
-                        if (um.team == "swat" && pc->team == "swat" &&
-                            (pc->squad == "blue" || pc->squad == "red")) {
+                        // 1) PVP return-to-original-team switch while still waiting to respawn (e.g. Sus -> SWAT -> Sus,
+                        //    or SWAT -> Sus -> SWAT): checked BEFORE the CO-OP squad block so SWAT return switches
+                        //    can never be shadowed by an earlier `um.team == "swat" && pc->team == "swat"` branch!
+                        if (!um.pendingTeamSwitchTo.empty() && pc->team == um.team &&
+                            (tMs - um.lastTeamSwitchMs) >= 120) {
+                            const std::string prevTo = um.pendingTeamSwitchTo;
+                            um.pendingTeamSwitchTo.clear();
+                            um.pendingTeamSwitchEventIdx = static_cast<size_t>(-1);
+                            um.lastTeamSwitchMs = tMs;
+                            auto ulsIt = g_sess.unitLast.find(um.id);
+                            if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
+                                ReplayEvent sev{};
+                                sev.tMs = tMs;
+                                sev.type = "team_switch";
+                                sev.actorId = um.id;
+                                sev.targetId = um.id;
+                                sev.gadget = pc->team;
+                                sev.text = prevTo;
+                                sev.x = ulsIt->second.x; sev.y = ulsIt->second.y; sev.z = ulsIt->second.z;
+                                g_sess.arch->events.push_back(std::move(sev));
+                            }
+                        } else if (um.team == "swat" && pc->team == "swat" &&
+                                   (pc->squad == "blue" || pc->squad == "red")) {
                             if (!um.squadConfirmed) {
                                 um.squad = pc->squad;
                                 um.squadConfirmed = true;
                             } else if (tMs >= 400 &&
                                        (um.squad == "blue" || um.squad == "red") &&
-                                       um.squad != pc->squad && (tMs - um.lastTeamSwitchMs) >= 600) {
+                                       um.squad != pc->squad && (tMs - um.lastTeamSwitchMs) >= 120) {
                                 const std::string prevSquad = um.squad;
                                 um.squad = pc->squad;
                                 um.lastTeamSwitchMs = tMs;
@@ -13656,7 +13680,7 @@ static void SampleWorldTick(ULevel* level) {
                                    (pc->team == "swat" || pc->team == "sus") &&
                                    pc->team != um.team &&
                                    um.pendingTeamSwitchTo != pc->team &&
-                                   (tMs - um.lastTeamSwitchMs) >= 600) {
+                                   (tMs - um.lastTeamSwitchMs) >= 120) {
                             auto ulsIt = g_sess.unitLast.find(um.id);
                             if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
                                 ReplayEvent sev{};
@@ -13671,9 +13695,6 @@ static void SampleWorldTick(ULevel* level) {
                                 um.lastTeamSwitchMs = tMs;
                                 g_sess.arch->events.push_back(std::move(sev));
                             }
-                        } else if (pc->team == um.team && !um.pendingTeamSwitchTo.empty()) {
-                            um.pendingTeamSwitchTo.clear();
-                            um.pendingTeamSwitchEventIdx = static_cast<size_t>(-1);
                         }
                     }
                     // Immediately reflect dead-player CO-OP squad / leader transitions in this tick's frame flags
