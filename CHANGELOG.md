@@ -20,6 +20,8 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 - Fixed mid-round Red Team joins occasionally emitting a false "Blue → Red" squad switch when `PRI` attaches one tick late, and fixed Vanilla 1.1 CO-OP players being erroneously labeled Blue upon death.
 - Fixed potential desync between squad state and `team_switch` events when a CO-OP player rapidly toggles Blue/Red within 600ms.
 - Fixed CO-OP respawn mods missing same-tick squad-switch-on-respawn events, and fixed dead CO-OP Suspect human players being falsely detached as stale due to non-authoritative fallback team numbers.
+- Fixed FRTE free-look (`bShoulderLook`) displaying incorrect body orientation when the recorder fabricated a body-yaw lock in scenarios where body and view yaw were not decoupled.
+- Fixed door-mounted frag traps losing their BSP zone (`Region.ZoneNumber`) upon immediate post-detonation destruction, causing blast coverage to be erroneously clipped into a tiny invisible sliver.
 
 ---
 

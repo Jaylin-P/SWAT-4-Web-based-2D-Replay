@@ -2416,6 +2416,7 @@ struct TrapSnapshot {
     bool laserArmed = false;
     bool hiddenBase = false;
     bool hasLaserSwitch = false;
+    uint8_t regionZone = 0; // Cached live Actor.Region.ZoneNumber so post-Reaction_Destroy blasts keep true SameZone
     float laserSwitchX = 0.0f, laserSwitchY = 0.0f, laserSwitchZ = 0.0f;
     AActor* laserScriptPtr = nullptr;
     AActor* laserMeshPtr = nullptr;
@@ -2433,6 +2434,7 @@ struct ExplosivePropSnapshot {
     bool exploded = false;
     bool initialHidden = false;
     bool initialBroken = false;
+    uint8_t regionZone = 0; // Cached live Actor.Region.ZoneNumber so post-Reaction_Destroy blasts keep true SameZone
     AActor* actorPtr = nullptr;
     std::vector<UObject*> reactionPtrs;
 };
@@ -2591,9 +2593,6 @@ struct UnitLastSample {
     bool throwWindupActive = false;
     bool throwWindupReleased = false;
     std::string throwWindupGadget;
-    // Live Shoulder-Look (free head turn) body-yaw lock tracking
-    bool shoulderLookPrev = false;
-    float shoulderBodyYawDeg = 0.0f;
     // Live SniperPawn bolt-cycle reload edge tracking
     bool sniperReloadingPrev = false;
     // Live CO-OP Officer Compliance Shout pure-memory state (works in SP Career & MP CO-OP, Human & AI!)
@@ -2718,6 +2717,7 @@ struct ProjectileTrack {
     std::vector<ProjectilePoint> path;
     AActor* actorPtr = nullptr;
     int32_t actorNameIdx = -1;
+    uint8_t regionZone = 0; // Cached live Actor.Region.ZoneNumber for fallback-polled indoor flashbang/ninebang blasts
     bool active = true;
 };
 
@@ -6682,6 +6682,13 @@ static bool QueryPointRegion(ULevel* level, AActor* levelInfo, const FVector& pt
     return true;
 }
 
+static inline uint8_t ReadActorRegionZone(AActor* a, const ClassOffsets& co) noexcept {
+    if (!IsValidPtr(a) || co.offRegion < 0) return 0u;
+    const int32_t leaf = ReadInt32(a, co.offRegion + 4);
+    const uint8_t zn = ReadByte(a, co.offRegion + 8);
+    return (leaf >= 0 && zn > 0) ? zn : 0u;
+}
+
 // Engine-faithful RWOSupport.u::Reaction_DamageRadius::DealDamage() blast polygon!
 // - Vanilla / TSS / FR&BFHLR / SEF_FR / SAS Mod:
 //     VisibleCollidingActors + FastTrace(0x0286) -> solid walls AND closed doors (DoorModel.bWorldGeometry=true) block blasts!
@@ -6696,7 +6703,8 @@ static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* 
                                                          const FVector& pos, float maxRad,
                                                          float startZOff, float endZOff,
                                                          bool forceSameZone = false,
-                                                         float* outEffZ = nullptr, bool* outHasEffZ = nullptr) {
+                                                         float* outEffZ = nullptr, bool* outHasEffZ = nullptr,
+                                                         uint8_t cachedOriginZone = 0) {
     std::vector<int32_t> poly;
     if (outHasEffZ) *outHasEffZ = false;
     if (!g_fnSingleLineCheck || !IsValidPtr(level) || maxRad < 20.0f) return poly;
@@ -6731,13 +6739,14 @@ static std::vector<int32_t> ComputeRwoBlastOcclusionPoly(ULevel* level, AActor* 
         if (IsValidPtr(originActor) && g_fnGetClass) {
             UClass* ocls = g_fnGetClass(reinterpret_cast<const UObject*>(originActor));
             if (IsValidPtr(ocls)) {
-                const auto& oco = GetClassOffsets(ocls);
-                if (oco.offRegion >= 0) {
-                    const int32_t leaf = ReadInt32(originActor, oco.offRegion + 4);
-                    const uint8_t zn = ReadByte(originActor, oco.offRegion + 8);
-                    if (leaf >= 0 && zn > 0) originZone = zn;
-                }
+                originZone = ReadActorRegionZone(originActor, GetClassOffsets(ocls));
             }
+        }
+        // When Reaction_Destroy already destroyed the trap/prop before the 32Hz poll ran (originActor == nullptr),
+        // fall back to the live Actor.Region.ZoneNumber cached prior to detonation BEFORE trying PointRegion(pos)
+        // (door-mounted FragTrap sockets sit embedded at +/-1.6 UU inside the door leaf where PointRegion fails!).
+        if (originZone == 0 && cachedOriginZone > 0) {
+            originZone = cachedOriginZone;
         }
         if (originZone == 0) {
             FPointRegion pr{};
@@ -7051,6 +7060,9 @@ static bool UpdateTrapLiveLocation(TrapSnapshot& tr) {
     tr.x = loc.X;
     tr.y = loc.Y;
     tr.z = loc.Z;
+    if (const uint8_t zn = ReadActorRegionZone(tr.actorPtr, tco); zn > 0) {
+        tr.regionZone = zn;
+    }
     return true;
 }
 
@@ -7805,10 +7817,12 @@ static void PollLiveDoorsFast(int32_t tMs) {
                 // the trap DamageSource, NEVER the door's DoorModel (which is still closed at 0 deg on frame-0 opening triggers!).
                 FVector trapOrigin{prev.x, prev.y, prev.z};
                 AActor* trapIgnore = isDoorTrapPtrLive(prev) ? prev.trapPtr : nullptr;
+                uint8_t trapCachedZone = 0;
                 auto ltit = g_sess.liveTraps.find(prev.trapId);
                 if (ltit != g_sess.liveTraps.end()) {
                     trapOrigin = {ltit->second.x, ltit->second.y, ltit->second.z};
                     tev.text = ltit->second.label;
+                    trapCachedZone = ltit->second.regionZone;
                 }
                 tev.x = trapOrigin.X; tev.y = trapOrigin.Y; tev.z = trapOrigin.Z;
                 if (trapExploded) {
@@ -7825,7 +7839,8 @@ static void PollLiveDoorsFast(int32_t tMs) {
                     if (tev.gadget != "alarm") {
                         tev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapIgnore,
                                                                      trapOrigin, effRad, 0.0f, 0.0f,
-                                                                     false, &tev.effZ, &tev.hasEffZ);
+                                                                     false, &tev.effZ, &tev.hasEffZ,
+                                                                     trapCachedZone);
                     }
                 } else {
                     tev.type = "trap_disarm";
@@ -7864,6 +7879,9 @@ static std::string RegisterTrapOrBomb(AActor* a, const ClassOffsets& co, const s
             if (lit != g_sess.liveTraps.end()) {
                 if (lit->second.doorId.empty()) lit->second.doorId = linkedDoorId;
                 ResolveTrapAttachment(a, co, lit->second);
+                if (const uint8_t zn = ReadActorRegionZone(a, co); zn > 0) {
+                    lit->second.regionZone = zn;
+                }
                 for (auto& initT : g_sess.arch->initialTraps) {
                     if (initT.id == it->second) {
                         initT.doorId = lit->second.doorId;
@@ -7899,6 +7917,7 @@ static std::string RegisterTrapOrBomb(AActor* a, const ClassOffsets& co, const s
         ? ReadBoolProp(a, co.offTrapActive, co.maskTrapActive) : true;
     tr.initialHidden = (co.offHidden >= 0 && co.maskHidden && ReadBoolProp(a, co.offHidden, co.maskHidden));
     tr.c2Disables = (co.offTrapC2Disables >= 0 && co.maskTrapC2Disables && ReadBoolProp(a, co.offTrapC2Disables, co.maskTrapC2Disables));
+    tr.regionZone = ReadActorRegionZone(a, co);
     tr.actorPtr = a;
 
     g_sess.trapIdByPtr[a] = tr.id;
@@ -7946,6 +7965,7 @@ static std::string RegisterExplosiveProp(AActor* a, const ClassOffsets& co, bool
     pr.duration = bestDur;
     pr.initialHidden = initHidden;
     pr.initialBroken = initBroken;
+    pr.regionZone = ReadActorRegionZone(a, co);
     pr.actorPtr = a;
     pr.reactionPtrs = std::move(reacts);
 
@@ -8009,9 +8029,14 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
                             blastPos = cl;
                         }
                     }
+                    if (const uint8_t zn = ReadActorRegionZone(pr.actorPtr, pco); zn > 0) {
+                        pr.regionZone = zn;
+                    }
                 }
             }
         }
+        if (actorGone) ignoreObj = nullptr;
+        uint8_t propCachedZone = pr.regionZone;
         const bool selfDestroyed = actorGone || actorHiddenNow || actorBrokenNow;
 
         int32_t bestMatchRank = 0; // 3=exact DamageSource==self, 2=unique reaction, 1=shared reaction + selfDestroyed
@@ -8047,7 +8072,8 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
                 firedRad = pr.radius;
                 instigatorId.clear();
                 blastPos = {pr.x, pr.y, pr.z};
-                ignoreObj = pr.actorPtr;
+                ignoreObj = actorGone ? nullptr : pr.actorPtr;
+                propCachedZone = pr.regionZone;
                 if (rco.offReactionRadius >= 0) {
                     const float rr = ReadFloat(r, rco.offReactionRadius);
                     if (rr >= 20.0f && rr <= 3000.0f) firedRad = rr;
@@ -8064,10 +8090,18 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
                     UClass* scls = g_fnGetClass(reinterpret_cast<const UObject*>(src));
                     if (IsValidPtr(scls)) {
                         const auto& sco = GetClassOffsets(scls);
-                        const FVector sl = ReadVec(src, sco.offLoc);
-                        if (std::isfinite(sl.X) && std::isfinite(sl.Y) && std::isfinite(sl.Z)) {
-                            blastPos = sl;
-                            ignoreObj = src;
+                        const bool srcLive = IsActorLive(src, sco);
+                        if (srcLive) {
+                            const FVector sl = ReadVec(src, sco.offLoc);
+                            if (std::isfinite(sl.X) && std::isfinite(sl.Y) && std::isfinite(sl.Z)) {
+                                blastPos = sl;
+                                ignoreObj = src;
+                            }
+                            if (const uint8_t szn = ReadActorRegionZone(src, sco); szn > 0) {
+                                propCachedZone = szn;
+                            }
+                        } else if (src == pr.actorPtr) {
+                            ignoreObj = nullptr;
                         }
                     }
                 }
@@ -8091,7 +8125,7 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
         pev.radius = reachRad;
         pev.duration = pr.duration;
         pev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, ignoreObj, blastPos, reachRad, 0.0f, 0.0f,
-                                                     false, &pev.effZ, &pev.hasEffZ);
+                                                     false, &pev.effZ, &pev.hasEffZ, propCachedZone);
         g_sess.arch->events.push_back(std::move(pev));
     }
 
@@ -8147,6 +8181,11 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
         const auto& co = GetClassOffsets(cls);
 
         const bool alive = IsActorLive(prev.actorPtr, co);
+        if (alive) {
+            if (const uint8_t zn = ReadActorRegionZone(prev.actorPtr, co); zn > 0) {
+                prev.regionZone = zn;
+            }
+        }
         bool curActive = alive;
         if (alive && co.offTrapActive >= 0 && co.maskTrapActive) {
             curActive = ReadBoolProp(prev.actorPtr, co.offTrapActive, co.maskTrapActive);
@@ -8175,9 +8214,11 @@ static void PollLiveTrapsAndZonesFast(int32_t tMs) {
             const float effRad = (prev.kind == "alarm" || prev.kind == "flash") ? rawRad : EffectiveRwoBlastRadius(rawRad, trapDropOff);
             ev.radius = effRad;
             if (prev.kind != "alarm") {
-                ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, prev.actorPtr,
+                AActor* trapIgnore = alive ? prev.actorPtr : nullptr;
+                ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapIgnore,
                                                             {prev.x, prev.y, prev.z}, effRad, 0.0f, 0.0f,
-                                                            false, &ev.effZ, &ev.hasEffZ);
+                                                            false, &ev.effZ, &ev.hasEffZ,
+                                                            prev.regionZone);
             }
         } else {
             prev.disarmed = true;
@@ -9118,7 +9159,7 @@ static void EmitProjectileDetonation(ProjectileTrack& pt, ULevel* level, AActor*
         }
         if (indoorCeiling) {
             dev.blastPoly = ComputeRwoBlastOcclusionPoly(level, projActor, loc, pt.radius, 0.0f, 66.0f, true,
-                                                         &dev.effZ, &dev.hasEffZ);
+                                                         &dev.effZ, &dev.hasEffZ, pt.regionZone);
             g_sess.arch->events.push_back(std::move(dev));
             return;
         }
@@ -9264,6 +9305,9 @@ static void PollActiveProjectilesFast(int32_t tMs) {
 
         const FVector loc = ReadVec(pt.actorPtr, co.offLoc);
         if (!std::isfinite(loc.X) || !std::isfinite(loc.Y) || !std::isfinite(loc.Z)) continue;
+        if (const uint8_t zn = ReadActorRegionZone(pt.actorPtr, co); zn > 0) {
+            pt.regionZone = zn;
+        }
         if (pt.path.empty() ||
             std::hypot(pt.path.back().x - loc.X, pt.path.back().y - loc.Y) >= 4.0f ||
             std::fabs(pt.path.back().z - loc.Z) >= 4.0f) {
@@ -10816,6 +10860,9 @@ static void SampleWorldTick(ULevel* level) {
                     pt.path.push_back({tMs, loc.X, loc.Y, loc.Z});
                 }
 
+                if (const uint8_t zn = ReadActorRegionZone(a, co); zn > 0) {
+                    pt.regionZone = zn;
+                }
                 const int32_t evMs = pt.startMs;
                 const std::string throwerCopy = pt.throwerId;
                 const std::string kindCopy = pt.kind;
@@ -10894,6 +10941,9 @@ static void SampleWorldTick(ULevel* level) {
             } else {
                 ProjectileTrack& pt = g_sess.arch->projectiles[pit->second];
                 if (pt.active && pt.detonateMs < 0) {
+                    if (const uint8_t zn = ReadActorRegionZone(a, co); zn > 0) {
+                        pt.regionZone = zn;
+                    }
                     if (pt.path.empty() ||
                         std::hypot(pt.path.back().x - loc.X, pt.path.back().y - loc.Y) >= 4.0f ||
                         std::fabs(pt.path.back().z - loc.Z) >= 4.0f) {
@@ -11722,19 +11772,12 @@ static void SampleWorldTick(ULevel* level) {
                                    ReadBoolProp(a, co.offShoulderLook, co.maskShoulderLook));
         int32_t headDeltaDeg = 0;
         if (shoulderLook) {
-            if (!ls.shoulderLookPrev) {
-                ls.shoulderBodyYawDeg = ls.hasSample ? ls.yawDeg : pawnYawDeg;
-            }
-            float diffPawnView = viewYawDeg - pawnYawDeg;
-            while (diffPawnView > 180.0f) diffPawnView -= 360.0f;
-            while (diffPawnView < -180.0f) diffPawnView += 360.0f;
-            if (std::fabs(diffPawnView) > 1.5f) {
-                yawDeg = pawnYawDeg;
-                ls.shoulderBodyYawDeg = pawnYawDeg;
-            } else {
-                yawDeg = ls.shoulderBodyYawDeg;
-            }
-            float dHead = viewYawDeg - yawDeg;
+            // Trust authentic engine Pawn.Rotation.Yaw (body) vs Controller.Rotation.Yaw (head/view):
+            // - FRTE 12.24+ MP & Single-Player: ServerMove preserves Pawn.Rotation.Yaw while ViewYaw turns freely (<= +/-137.3 deg).
+            // - Pre-12.24 FRTE MP: ServerMove rotates Pawn.Rotation.Yaw with ViewYaw (body & view turn together),
+            //   so diff is ~0 deg -> body keeps its true live yaw and viewer displays "自由转头" instead of a fabricated 180 deg neck twist!
+            yawDeg = pawnYawDeg;
+            float dHead = viewYawDeg - pawnYawDeg;
             while (dHead > 180.0f) dHead -= 360.0f;
             while (dHead < -180.0f) dHead += 360.0f;
             headDeltaDeg = static_cast<int32_t>(std::lround(dHead * 0.5f)) * 2;
@@ -11743,7 +11786,6 @@ static void SampleWorldTick(ULevel* level) {
         } else if (leanState != 0 && co.isSwatPlayer) {
             yawDeg = viewYawDeg;
         }
-        ls.shoulderLookPrev = shoulderLook;
 
         uint32_t flags = 0;
         if (!isDead) flags |= 1u;
@@ -15585,6 +15627,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         pt.startMs = tMs;
         pt.actorPtr = proj;
         pt.actorNameIdx = ReadInt32(proj, 0x20);
+        pt.regionZone = ReadActorRegionZone(proj, co);
         AActor* inst = (co.offInstigator >= 0) ? static_cast<AActor*>(ReadPtr(proj, co.offInstigator)) : nullptr;
         if (!IsValidPtr(inst) && co.offOwner >= 0) inst = static_cast<AActor*>(ReadPtr(proj, co.offOwner));
         pt.throwerId = LookupActorUnitId(inst);
@@ -15677,7 +15720,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             // DoorModel is still at 0 deg closed and Reaction_DamageRadius::DealDamage() strictly occludes foreign Zones!
             ev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, trapActor,
                                                         {tr.x, tr.y, tr.z}, effRad, 0.0f, 0.0f,
-                                                        false, &ev.effZ, &ev.hasEffZ);
+                                                        false, &ev.effZ, &ev.hasEffZ,
+                                                        tr.regionZone);
         }
         g_sess.arch->events.push_back(std::move(ev));
         return;
@@ -15698,10 +15742,21 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             if (rad < 25.0f || rad > 3000.0f) return;
 
             // If Owner is already a registered BoobyTrap that emitted trap_trigger, skip duplicate!
+            uint8_t execCachedZone = ReadActorRegionZone(owner, oco);
             auto tpit = g_sess.trapIdByPtr.find(owner);
             if (tpit != g_sess.trapIdByPtr.end()) {
                 auto lit = g_sess.liveTraps.find(tpit->second);
-                if (lit != g_sess.liveTraps.end() && lit->second.tripped) return;
+                if (lit != g_sess.liveTraps.end()) {
+                    if (lit->second.tripped) return;
+                    if (execCachedZone == 0) execCachedZone = lit->second.regionZone;
+                }
+            }
+            if (execCachedZone == 0) {
+                auto ppit = g_sess.propIdByPtr.find(owner);
+                if (ppit != g_sess.propIdByPtr.end()) {
+                    auto lpit = g_sess.liveProps.find(ppit->second);
+                    if (lpit != g_sess.liveProps.end()) execCachedZone = lpit->second.regionZone;
+                }
             }
             // Deduplicate dense multi-pipebomb cluster blasts within 200ms & 70 UU
             const auto& evs = g_sess.arch->events;
@@ -15722,8 +15777,9 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             const uint8_t execDropOff = (co.offReactionDropOff >= 0) ? ReadByte(self, co.offReactionDropOff) : 1u;
             const float reachRad = EffectiveRwoBlastRadius(rad, execDropOff);
             bev.radius = reachRad;
-            bev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, owner, loc, reachRad, 0.0f, 0.0f,
-                                                         false, &bev.effZ, &bev.hasEffZ);
+            AActor* execIgnore = IsActorLive(owner, oco) ? owner : nullptr;
+            bev.blastPoly = ComputeRwoBlastOcclusionPoly(g_sess.level, execIgnore, loc, reachRad, 0.0f, 0.0f,
+                                                         false, &bev.effZ, &bev.hasEffZ, execCachedZone);
             g_sess.arch->events.push_back(std::move(bev));
             return;
         }
