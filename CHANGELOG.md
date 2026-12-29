@@ -7,6 +7,17 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ---
 
+## [2026-12-30]
+
+### Fixed
+- Fixed wedged doors losing their wedge icon prematurely in the web player after a breaching shotgun breaks only the lock (`lock_only`, door remains closed and wedged in SEF / FR / FRTE).
+- Fixed wedged doors aborted in `BeingBlasted` by breaching shotguns or battering rams retaining stale `PendingPosition` / `DesiredPosition` / `MR_Blasted` state that triggered a phantom "Breached Door" and subsequent "Closed Door" the instant the wedge was removed (and cleared stale non-C2 pending breach cache so rapid unwedge + normal manual open within 600ms is not misclassified as a breach).
+- Fixed C2 detonations on already-broken wedged doors in FRTE being blocked by the `!curWedged` gate into a split `c2_reblast` + plain `door_open` or tick+1 close/open flicker, and stopped hardcoding `curWedged = false` on `RemoveDoorFromFrame()` door detachment so residual doorframe wedges stay synced via `keep_wedge`.
+- Fixed C2 (and Vanilla 1.1 / TSS breaching shotguns) destroying a wedge during a breach emitting a duplicate misleading "Removed Wedge" (`door_unwedge`) event on the same tick.
+- Fixed non-C2 breaches (breaching shotguns or battering rams) on a door carrying an undetonated C2 charge clearing the planted C2 icon in the web player or misattributing the breach / door-trap disable as a C2 blast in the recorder, and cleared `pendingDoorBreach` on open-door `c2_reblast` so closing the door within 600ms cannot bounce back open.
+
+---
+
 ## [2026-12-28]
 
 ### Changed

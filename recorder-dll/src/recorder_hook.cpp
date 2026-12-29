@@ -2363,6 +2363,7 @@ struct DoorSnapshot {
     uint8_t doorPos = 0;       // 0=Closed, 1=OpenLeft, 2=OpenRight, 3=PartialOpenLeft, 4=PartialOpenRight
     float openAngleDeg = 0.0f; // 0=Closed, ~35=PartialOpen (FR/FRTE FreezeAnimAt 15), 84=FullOpen
     uint8_t moveReason = 0;    // SwatDoor::EMoveReason: 0=MR_Interacted, 1=MR_Breached (C2), 2=MR_Blasted (Shotgun/Ram)
+    bool abortedWedgedBlast = false; // True after BeingBlasted aborted on a wedged door (stale Pending/Desired/MR_Blasted)
     float ramDamage = 0.0f;    // FR/FRTE SwatDoor::RamDamage (incremented on every BatteringRam impact)
     int32_t lastRamDamageMs = -999999;
     bool locked = false;
@@ -2748,6 +2749,7 @@ struct ReplayEvent {
     bool hasEffZ = false;
     bool hasEnd = false;
     bool hasYaw = false;
+    bool keepWedge = false;
     std::vector<int32_t> blastPoly;
     std::vector<BulletPathNode> bulletPath;
 };
@@ -3042,6 +3044,7 @@ static void WriteRoundJsonToDisk(const RoundArchive& r) {
         if (e.expandSec > 0.0f) std::fprintf(fp, ",\"expand\":%.1f", e.expandSec);
         if (e.duration > 0.0f) std::fprintf(fp, ",\"duration\":%.2f", e.duration);
         if (e.openDir != 0) std::fprintf(fp, ",\"open_dir\":%d", e.openDir);
+        if (e.keepWedge) std::fprintf(fp, ",\"keep_wedge\":1");
         if (e.objIdx >= 0) std::fprintf(fp, ",\"obj_idx\":%d", e.objIdx);
         if (e.objState >= 0) std::fprintf(fp, ",\"obj_state\":%d", e.objState);
         if (!e.blastPoly.empty()) {
@@ -4141,6 +4144,15 @@ static void ReadDoorState(AActor* a, const ClassOffsets& co, DoorSnapshot& d) {
     CallBoolUFunc(obj, co.fnIsOpening, isOpening);
     CallBoolUFunc(obj, co.fnIsOpen, isOpen);
 
+    // SWAT4 pre-spawns DeployedWedge and DeployedC2ChargeLeft/Right as hidden placeholders on every door!
+    // Read wedge state BEFORE ResolveDoorPositionState so a wedged door with an aborted BeingBlasted
+    // (stale PendingPosition/DesiredPosition/MR_Blasted) is never initialized as open.
+    AActor* wedgePtr = (co.offDeployedWedge >= 0) ? static_cast<AActor*>(ReadPtr(a, co.offDeployedWedge)) : nullptr;
+    d.wedged = IsActorVisibleLive(wedgePtr);
+    if (!d.wedged && co.fnIsWedged && CallBoolUFunc(obj, co.fnIsWedged, tmp) && tmp) {
+        d.wedged = true;
+    }
+
     // Resolve exact DoorPosition (Closed / OpenLeft / OpenRight / FRTE PartialOpenLeft / PartialOpenRight)
     if (co.offDoorMoveReason >= 0) {
         const uint8_t mr = ReadByte(a, co.offDoorMoveReason);
@@ -4150,20 +4162,25 @@ static void ReadDoorState(AActor* a, const ClassOffsets& co, DoorSnapshot& d) {
         const float rd = ReadFloat(a, co.offDoorRamDamage);
         d.ramDamage = (std::isfinite(rd) && rd >= 0.0f && rd < 1000.0f) ? rd : 0.0f;
     }
-    ResolveDoorPositionState(a, obj, co, isClosing, isOpening, isOpen, broken, maxYawDelta, signedYawDelta,
+    const uint8_t initRawCurP = (co.offDoorCurPos >= 0) ? ReadByte(a, co.offDoorCurPos) : 0;
+    const uint8_t initRawPendP = (co.offDoorPendPos >= 0) ? ReadByte(a, co.offDoorPendPos) : 0;
+    if (!d.detached && d.wedged && !isOpen && !isOpening && initRawCurP == 0 && maxYawDelta <= 5.0f &&
+        d.moveReason != 1 && ((initRawPendP >= 1 && initRawPendP <= 4) || d.moveReason == 2)) {
+        d.abortedWedgedBlast = true;
+    }
+    ResolveDoorPositionState(a, obj, co, isClosing, isOpening, isOpen, broken && !d.abortedWedgedBlast, maxYawDelta, signedYawDelta,
                              d.open, d.openDir, d.doorPos, d.openAngleDeg);
+    if (!d.detached && ((d.wedged && d.moveReason != 1) || d.abortedWedgedBlast) &&
+        !isOpen && !isOpening && maxYawDelta <= 5.0f && initRawCurP == 0) {
+        d.open = false;
+        d.openDir = 0;
+        d.doorPos = 0;
+        d.openAngleDeg = 0.0f;
+    }
 
     bool locked = false;
     if (CallBoolUFunc(obj, co.fnIsLocked, tmp)) locked = tmp;
     d.locked = locked;
-
-    // SWAT4 pre-spawns DeployedWedge and DeployedC2ChargeLeft/Right as hidden placeholders on every door!
-    // Only report wedged/C2 when the attachment is actually visible / CurrentlyDeployed == true.
-    AActor* wedgePtr = (co.offDeployedWedge >= 0) ? static_cast<AActor*>(ReadPtr(a, co.offDeployedWedge)) : nullptr;
-    d.wedged = IsActorVisibleLive(wedgePtr);
-    if (!d.wedged && co.fnIsWedged && CallBoolUFunc(obj, co.fnIsWedged, tmp) && tmp) {
-        d.wedged = true;
-    }
 
     d.hasC2 = CaptureActiveC2Specs(a, co, d);
 
@@ -7317,37 +7334,113 @@ static void PollLiveDoorsFast(int32_t tMs) {
             }
         }
 
-        if (!curDetached) {
-            // Pure-memory wedge check BEFORE ResolveDoorPositionState so a wedged door blasted by shotgun/ram
-            // (where BeingBlasted.StartMoving() bails out via GotoState('')) is never falsely marked open!
-            if (dco.offDeployedWedge >= 0) {
-                AActor* wedgePtr = static_cast<AActor*>(ReadPtr(prev.actorPtr, dco.offDeployedWedge));
-                curWedged = IsActorVisibleLive(wedgePtr);
-            } else if (dco.fnIsWedged) {
-                bool tw = false;
-                if (CallBoolUFunc(dobj, dco.fnIsWedged, tw)) curWedged = tw;
-            }
+        // Pure-memory wedge check (runs even if door leaf detached: FRTE RemoveDoorFromFrame only hides BoobyTrap,
+        // NOT DeployedWedge, and BeingBreached only calls DeployedWedge.OnRemoved() when !IsBroken()).
+        if (dco.offDeployedWedge >= 0) {
+            AActor* wedgePtr = static_cast<AActor*>(ReadPtr(prev.actorPtr, dco.offDeployedWedge));
+            curWedged = IsActorVisibleLive(wedgePtr);
+        } else if (dco.fnIsWedged) {
+            bool tw = false;
+            if (CallBoolUFunc(dobj, dco.fnIsWedged, tw)) curWedged = tw;
+        }
 
+        if (!curDetached) {
+            curHasC2 = CaptureActiveC2Specs(prev.actorPtr, dco, prev);
+        } else {
+            curHasC2 = false;
+        }
+
+        // Distinguish C2 detonation from Toolkit disarming C2 BEFORE ResolveDoorPositionState so
+        // C2 detonating on an already-broken wedged door (FRTE BeingBreached) resolves tick-0 swing cleanly!
+        bool wasC2Disarmed = false;
+        std::string c2DisarmerId;
+        if (prev.hasC2 && !curHasC2) {
+            auto dit = g_sess.lastC2DisarmMsByDoor.find(prev.id);
+            if (dit != g_sess.lastC2DisarmMsByDoor.end() && (tMs - dit->second) >= -200 && (tMs - dit->second) <= 1200) {
+                wasC2Disarmed = true;
+                c2DisarmerId = g_sess.lastC2DisarmActorByDoor[prev.id];
+            }
+            if (!wasC2Disarmed) {
+                for (const auto& ukv : g_sess.unitLast) {
+                    const auto& uls = ukv.second;
+                    if (uls.qualifyActive && uls.qualifyKind == "c2_disarm" &&
+                        (uls.qualifyDoorId == prev.id ||
+                         (std::hypot(uls.x - prev.x, uls.y - prev.y) <= 150.0f && std::fabs(uls.z - prev.z) <= 120.0f))) {
+                        wasC2Disarmed = true;
+                        c2DisarmerId = ukv.first;
+                        break;
+                    }
+                }
+            }
+            if (!wasC2Disarmed) {
+                const auto& evs = g_sess.arch->events;
+                for (auto rit = evs.rbegin(); rit != evs.rend(); ++rit) {
+                    if (tMs - rit->tMs > 1200) break;
+                    if (rit->type == "action_end" && rit->gadget == "c2_disarm" && rit->text != "interrupted") {
+                        if (rit->doorId == prev.id ||
+                            (std::hypot(rit->x - prev.x, rit->y - prev.y) <= 160.0f && std::fabs(rit->z - prev.z) <= 120.0f)) {
+                            wasC2Disarmed = true;
+                            c2DisarmerId = rit->actorId;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!wasC2Disarmed && !prev.broken && !curBroken && curMoveReason != 1 &&
+                !(hasPendingBreach && pendingBreach.gadget == "c2")) {
+                // If an intact (unbroken) door loses C2 without breaking or MR_Breached, a Toolkit disarmed it!
+                for (const auto& ukv : g_sess.unitLast) {
+                    const auto& uls = ukv.second;
+                    if (!uls.hasSample || !(uls.flags & 1u)) continue;
+                    if (ContainsAsciiI(uls.weapon, "Toolkit") &&
+                        std::hypot(uls.x - prev.x, uls.y - prev.y) <= 150.0f && std::fabs(uls.z - prev.z) <= 120.0f) {
+                        wasC2Disarmed = true;
+                        c2DisarmerId = ukv.first;
+                        break;
+                    }
+                }
+            }
+        }
+        const bool c2DetonatingNow =
+            (hasPendingBreach && pendingBreach.gadget == "c2") ||
+            (prev.hasC2 && !curHasC2 && !wasC2Disarmed) ||
+            (curMoveReason == 1 && prev.moveReason != 1);
+
+        bool curAbortedWedgedBlast = prev.abortedWedgedBlast;
+        if (!curDetached) {
             bool isClosing = false, isOpening = false, isOpen = false;
             CallBoolUFunc(dobj, dco.fnIsClosing, isClosing);
             CallBoolUFunc(dobj, dco.fnIsOpening, isOpening);
             CallBoolUFunc(dobj, dco.fnIsOpen, isOpen);
 
-            // Treat MR_Breached(1) / MR_Blasted(2) on non-wedged doors identically to isBroken for tick-0 swing resolution
-            // (fixes FR/FRTE BatteringRam on MVT_ThickMetal doors where BlockBrokenDoor=true leaves IsBroken()==false!).
-            const bool isBreachMoving = curBroken || (!curWedged && (curMoveReason == 1 || curMoveReason == 2));
+            const uint8_t rawCurP  = (dco.offDoorCurPos  >= 0) ? ReadByte(prev.actorPtr, dco.offDoorCurPos)  : 0;
+            const uint8_t rawPendP = (dco.offDoorPendPos >= 0) ? ReadByte(prev.actorPtr, dco.offDoorPendPos) : 0;
+
+            // Track BeingBlasted aborted by IsWedged() (SwatDoor::BeingBlasted::StartMoving -> GotoState(''))
+            // which leaves stale PendingPosition / DesiredPosition / ReasonForMove=MR_Blasted(2) in memory!
+            // Never set this during MR_Breached(1) (C2 BeingBreached ignores IsWedged() and always swings open).
+            if (c2DetonatingNow || curMoveReason == 1 || isOpen || isOpening || isClosing || rawCurP != 0 || maxYawDelta > 5.0f ||
+                (rawPendP == 0 && curMoveReason != 2)) {
+                curAbortedWedgedBlast = false;
+            } else if (curWedged && curMoveReason != 1 && !prev.open && !isOpen && !isOpening && rawCurP == 0 && maxYawDelta <= 5.0f &&
+                       ((rawPendP >= 1 && rawPendP <= 4) || curMoveReason == 2)) {
+                curAbortedWedgedBlast = true;
+            }
+
+            // Treat MR_Breached(1) / MR_Blasted(2) on non-wedged doors (and C2 MR_Breached even on wedged doors,
+            // since BeingBreached::StartMoving() never checks IsWedged()!) as breach-moving for tick-0 swing resolution.
+            const bool isBreachMoving = c2DetonatingNow ||
+                (!curAbortedWedgedBlast && (curBroken || (!curWedged && (curMoveReason == 1 || curMoveReason == 2))));
             ResolveDoorPositionState(prev.actorPtr, dobj, dco, isClosing, isOpening, isOpen, isBreachMoving,
                                      maxYawDelta, signedYawDelta,
                                      curOpen, curOpenDir, curDoorPos, curOpenAngleDeg);
-            // If door is still wedged shut and has not physically rotated, keep it closed
-            if (curWedged && !isOpen && !isOpening && maxYawDelta <= 5.0f) {
-                uint8_t rawCurP = (dco.offDoorCurPos >= 0) ? ReadByte(prev.actorPtr, dco.offDoorCurPos) : 0;
-                if (rawCurP == 0) {
-                    curOpen = false;
-                    curOpenDir = 0;
-                    curDoorPos = 0;
-                    curOpenAngleDeg = 0.0f;
-                }
+            // Keep closed while wedged (unless actively C2-breached via MR_Breached) or holding stale aborted BeingBlasted fields
+            if (((curWedged && !c2DetonatingNow && curMoveReason != 1 && !prev.open) || curAbortedWedgedBlast) &&
+                !isOpen && !isOpening && maxYawDelta <= 5.0f && rawCurP == 0) {
+                curOpen = false;
+                curOpenDir = 0;
+                curDoorPos = 0;
+                curOpenAngleDeg = 0.0f;
             }
 
             // Prevent non-interactive Vanilla/TSS/SAS broken doors from flickering once permanently blown open,
@@ -7357,15 +7450,15 @@ static void PollLiveDoorsFast(int32_t tMs) {
                 if (prev.openDir != 0) curOpenDir = prev.openDir;
                 if (prev.doorPos != 0) curDoorPos = prev.doorPos;
                 curOpenAngleDeg = 84.0f;
-            } else if (!prev.broken && curBroken) {
+            } else if ((!prev.broken && curBroken) || (c2DetonatingNow && !prev.open)) {
                 // On exact C2/shotgun breach tick: if DoorPosition hadn't settled yet, derive exact direction from
-                // existing open state (C2 on already-open door keeps prev.openDir!) or C2 side (Left->OpenRight=2, Right->OpenLeft=1)!
+                // existing open state (C2 on already-open door keeps prev.openDir!) or detonating C2 side (Left->2, Right->1)!
                 if (prev.open && prev.openDir != 0 && curDoorPos == 0) {
                     curOpen = true;
                     curOpenDir = prev.openDir;
                     curDoorPos = static_cast<uint8_t>(prev.openDir);
                     curOpenAngleDeg = (prev.openAngleDeg > 1.0f) ? prev.openAngleDeg : 84.0f;
-                } else if (curOpenDir == 0 && prev.hasC2 && prev.c2Side != 0) {
+                } else if (curOpenDir == 0 && c2DetonatingNow && prev.hasC2 && prev.c2Side != 0) {
                     curOpen = true;
                     curOpenDir = (prev.c2Side == 1) ? 2 : 1;
                     curDoorPos = static_cast<uint8_t>(curOpenDir);
@@ -7375,13 +7468,10 @@ static void PollLiveDoorsFast(int32_t tMs) {
 
             bool tmpLocked = false;
             if (CallBoolUFunc(dobj, dco.fnIsLocked, tmpLocked)) curLocked = tmpLocked;
-
-            curHasC2 = CaptureActiveC2Specs(prev.actorPtr, dco, prev);
         } else {
+            curAbortedWedgedBlast = false;
             curOpen = true;
             curLocked = false;
-            curWedged = false;
-            curHasC2 = false;
         }
 
         // Always keep RamDamage synced even on a failed ram swing so lastRamDamageMs stays fresh without emitting bogus door events
@@ -7393,7 +7483,11 @@ static void PollLiveDoorsFast(int32_t tMs) {
             (prev.locked != curLocked) || (prev.wedged != curWedged) || (prev.hasC2 != curHasC2) ||
             (prev.trapped != curTrapped) || (prev.trapTripped != curTrapTripped);
         if (!changed) {
+            if (curWedged && curAbortedWedgedBlast && hasPendingBreach && pendingBreach.gadget != "c2") {
+                g_sess.pendingDoorBreach.erase(prev.actorPtr);
+            }
             prev.moveReason = curMoveReason;
+            prev.abortedWedgedBlast = curAbortedWedgedBlast;
             continue;
         }
 
@@ -7426,7 +7520,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
         auto pushDoorEv = [&](const char* type, int32_t odir, const std::string& gadget = {},
                               const std::string& actorOverride = {}, const std::string& text = {},
                               bool attachC2Blast = false, float openAngDeg = 0.0f,
-                              bool allowInteractorFallback = true) {
+                              bool allowInteractorFallback = true, bool keepWedge = false) {
             ReplayEvent ev{};
             ev.tMs = tMs;
             ev.type = type;
@@ -7436,6 +7530,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
             ev.text = text;
             ev.x = prev.x; ev.y = prev.y; ev.z = prev.z;
             ev.openDir = odir;
+            ev.keepWedge = keepWedge;
             if (openAngDeg > 1.0f) ev.angleDeg = openAngDeg;
             if (attachC2Blast && prev.c2StunRad > 10.0f) {
                 const float bx = prev.hasC2Loc ? prev.c2X : prev.x;
@@ -7466,7 +7561,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
                     return;
                 }
             }
-            if (prev.hasC2 || curMoveReason == 1) {
+            if (c2DetonatingNow || curMoveReason == 1) {
                 outGadget = "c2";
                 if (!prev.c2PlanterId.empty()) outActor = prev.c2PlanterId;
                 return;
@@ -7533,29 +7628,31 @@ static void PollLiveDoorsFast(int32_t tMs) {
         // SwatDoor::Blasted sets BlockBrokenDoor=true, OR shotgun/ram re-breaching an already-broken closed hinged door!).
         // Engine-verified across Vanilla/TSS/SEF/FR/FRTE: ReasonForMove is ONLY 1(MR_Breached) or 2(MR_Blasted) inside Breached()/Blasted().
         const bool newlyOpened = (!prev.open && curOpen);
-        const bool newlyBreachOpened = !curDetached && !curWedged && (
-            (newlyOpened && (curMoveReason == 1 || curMoveReason == 2 || hasPendingBreach || ramDamagedNow)) ||
+        const bool newlyBreachOpened = !curDetached && !curAbortedWedgedBlast && (
+            (newlyOpened && (c2DetonatingNow || (!curWedged && (curMoveReason == 1 || curMoveReason == 2 || hasPendingBreach || ramDamagedNow)))) ||
             ((prev.doorPos == 3 || prev.doorPos == 4) && (curDoorPos == 1 || curDoorPos == 2) &&
-             (curMoveReason == 1 || curMoveReason == 2 || hasPendingBreach || ramDamagedNow)));
+             (c2DetonatingNow || (!curWedged && (curMoveReason == 1 || curMoveReason == 2 || hasPendingBreach || ramDamagedNow)))));
         const bool isBreachNow = newlyBroken || newlyBreachOpened;
         const bool curBrokenFixed = curBroken && !curDetached && !dco.brokenDoorInteractive;
         bool c2ConsumedByBreach = false;
         bool emittedBreachThisTick = false;
+        bool emittedLockOnlyBreach = false;
         if (isBreachNow) {
             emittedBreachThisTick = true;
             if (hasPendingBreach) g_sess.pendingDoorBreach.erase(prev.actorPtr);
             std::string breachGadget, breachActor;
             resolveBreachMeta(breachGadget, breachActor);
             if (newlyDetached && breachGadget.empty()) breachGadget = "c2";
-            const bool isC2Blast = prev.hasC2 && breachGadget == "c2";
+            const bool isC2Blast = c2DetonatingNow && breachGadget == "c2";
             if (isC2Blast) c2ConsumedByBreach = true;
-            // FRTE2 SwatDoor::FRTEIsLockOnlyBreach (SuperShortSG) & failed shotgun swing rolls break the lock
+            // FRTE2 SwatDoor::FRTEIsLockOnlyBreach (SuperShortSG) & failed/wedged shotgun swing rolls break the lock
             // while leaving the door closed (curOpen == false, curDoorPos == 0) -> tag "lock_only" so Web Player keeps leaf closed!
             const bool isLockOnly = newlyBroken && !newlyBreachOpened && !newlyDetached && !isC2Blast && !curOpen && curDoorPos == 0;
+            emittedLockOnlyBreach = isLockOnly;
             const std::string breachText = newlyDetached ? "detached"
                 : (isLockOnly ? "lock_only" : (curBrokenFixed ? "fixed" : ""));
             pushDoorEv("door_breach", isLockOnly ? 0 : curOpenDir, breachGadget, breachActor, breachText,
-                       isC2Blast);
+                       isC2Blast, 0.0f, true, curWedged);
         } else if (newlyDetached) {
             // Door panel detached 1+ ticks after breach (or second C2 blew an already-breached door off its hinges!)
             emittedBreachThisTick = true;
@@ -7563,11 +7660,14 @@ static void PollLiveDoorsFast(int32_t tMs) {
             std::string breachGadget, breachActor;
             resolveBreachMeta(breachGadget, breachActor);
             if (breachGadget.empty()) breachGadget = "c2";
-            const bool isC2Blast = prev.hasC2 && breachGadget == "c2";
+            const bool isC2Blast = c2DetonatingNow && breachGadget == "c2";
             if (isC2Blast) c2ConsumedByBreach = true;
             pushDoorEv("door_detach", 0, breachGadget, breachActor, "detached",
-                       isC2Blast);
+                       isC2Blast, 0.0f, true, curWedged);
         } else if (!curDetached) {
+            if (curWedged && curAbortedWedgedBlast && hasPendingBreach && pendingBreach.gadget != "c2") {
+                g_sess.pendingDoorBreach.erase(prev.actorPtr);
+            }
             // Authoritative actor resolution for door_open / door_close:
             // 1) RPC caller from PullDoor / PartialDoorPush / PartialDoorPull (100% exact even with multiple officers stacked!)
             // 2) Live nearby PendingInteractor / LastInteractor (rejects stale arrested/dead/far history)
@@ -7686,9 +7786,12 @@ static void PollLiveDoorsFast(int32_t tMs) {
             if (wedgeActor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) wedgeActor = interactorId;
             pushDoorEv("door_wedge", 0, {}, wedgeActor, {}, false, 0.0f, false);
             g_sess.forceInvRefresh = true;
-        } else if (prev.wedged && !curWedged) {
-            std::string unwedgeActor = resolveDoorToolActor(g_sess.lastWedgeRemoveByDoor, "wedge_remove", "Toolkit", "Wedge");
-            if (unwedgeActor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) unwedgeActor = interactorId;
+        } else if (prev.wedged && !curWedged && !(emittedBreachThisTick && !emittedLockOnlyBreach)) {
+            std::string unwedgeActor;
+            if (!emittedLockOnlyBreach) {
+                unwedgeActor = resolveDoorToolActor(g_sess.lastWedgeRemoveByDoor, "wedge_remove", "Toolkit", "Wedge");
+                if (unwedgeActor.empty() && isLiveNearDoor(interactorId, 180.0f, true)) unwedgeActor = interactorId;
+            }
             pushDoorEv("door_unwedge", 0, {}, unwedgeActor, {}, false, 0.0f, false);
             g_sess.forceInvRefresh = true;
         }
@@ -7708,61 +7811,14 @@ static void PollLiveDoorsFast(int32_t tMs) {
             g_sess.arch->events.push_back(std::move(cev));
             g_sess.forceInvRefresh = true;
         } else if (prev.hasC2 && !curHasC2 && !c2ConsumedByBreach) {
-            // C2 vanished on a door that was NOT newly broken/detached:
-            // Either disarmed by Toolkit, OR 2nd/Nth C2 detonated on an already-broken hinged FRTE door!
-            bool wasDisarmed = false;
-            std::string disarmerId;
-            auto dit = g_sess.lastC2DisarmMsByDoor.find(prev.id);
-            if (dit != g_sess.lastC2DisarmMsByDoor.end() && (tMs - dit->second) >= -200 && (tMs - dit->second) <= 1200) {
-                wasDisarmed = true;
-                disarmerId = g_sess.lastC2DisarmActorByDoor[prev.id];
-            }
-            if (!wasDisarmed) {
-                // Also check if any alive player is finishing a c2_disarm on or right next to this door
-                for (const auto& ukv : g_sess.unitLast) {
-                    const auto& uls = ukv.second;
-                    if (uls.qualifyActive && uls.qualifyKind == "c2_disarm" &&
-                        (uls.qualifyDoorId == prev.id ||
-                         (std::hypot(uls.x - prev.x, uls.y - prev.y) <= 150.0f && std::fabs(uls.z - prev.z) <= 120.0f))) {
-                        wasDisarmed = true;
-                        disarmerId = ukv.first;
-                        break;
-                    }
-                }
-            }
-            if (!wasDisarmed) {
-                // Backup check: scan recent c2_disarm completion events within 1200ms & 160 UU of this door
-                const auto& evs = g_sess.arch->events;
-                for (auto rit = evs.rbegin(); rit != evs.rend(); ++rit) {
-                    if (tMs - rit->tMs > 1200) break;
-                    if (rit->type == "action_end" && rit->gadget == "c2_disarm" && rit->text != "interrupted") {
-                        if (rit->doorId == prev.id ||
-                            (std::hypot(rit->x - prev.x, rit->y - prev.y) <= 160.0f && std::fabs(rit->z - prev.z) <= 120.0f)) {
-                            wasDisarmed = true;
-                            disarmerId = rit->actorId;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!wasDisarmed && !prev.broken) {
-                // If an intact (unbroken) door loses C2 without breaking, a Toolkit must have disarmed it!
-                for (const auto& ukv : g_sess.unitLast) {
-                    const auto& uls = ukv.second;
-                    if (!uls.hasSample || !(uls.flags & 1u)) continue;
-                    if (ContainsAsciiI(uls.weapon, "Toolkit") &&
-                        std::hypot(uls.x - prev.x, uls.y - prev.y) <= 150.0f && std::fabs(uls.z - prev.z) <= 120.0f) {
-                        wasDisarmed = true;
-                        disarmerId = ukv.first;
-                        break;
-                    }
-                }
-            }
-            if (wasDisarmed) {
-                pushDoorEv("door_c2_remove", 0, "c2", disarmerId, "", false, 0.0f, false);
+            // C2 vanished on a door that was NOT newly broken/breached/detached:
+            // Either disarmed by Toolkit, OR 2nd/Nth C2 detonated on an already-open broken FRTE door!
+            if (wasC2Disarmed) {
+                pushDoorEv("door_c2_remove", 0, "c2", c2DisarmerId, "", false, 0.0f, false);
             } else {
-                // 2nd/Nth C2 detonation on already-broken door -> emit full directional blast cone & clear C2 icon!
-                pushDoorEv("door_breach", curOpenDir, "c2", prev.c2PlanterId, "c2_reblast", true);
+                // 2nd/Nth C2 detonation on already-open broken door -> emit full directional blast cone & clear C2 icon!
+                if (hasPendingBreach && pendingBreach.gadget == "c2") g_sess.pendingDoorBreach.erase(prev.actorPtr);
+                pushDoorEv("door_breach", curOpenDir, "c2", prev.c2PlanterId, "c2_reblast", true, 0.0f, true, curWedged);
             }
         }
 
@@ -7774,7 +7830,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
             std::string blastInstigator;
             std::string disarmerId;
             const bool doorJustOpened = (!prev.open && curOpen);
-            const bool doorJustC2Breached = (curBroken && !prev.broken && prev.hasC2);
+            const bool doorJustC2Breached = c2DetonatingNow;
             if (!prev.trapId.empty()) {
                 auto tit = g_sess.liveTraps.find(prev.trapId);
                 if (tit != g_sess.liveTraps.end()) {
@@ -7855,6 +7911,7 @@ static void PollLiveDoorsFast(int32_t tMs) {
         prev.doorPos = curDoorPos;
         prev.openAngleDeg = curOpenAngleDeg;
         prev.moveReason = curMoveReason;
+        prev.abortedWedgedBlast = curAbortedWedgedBlast;
         prev.ramDamage = curRamDamage;
         prev.locked = curLocked;
         prev.wedged = curWedged;

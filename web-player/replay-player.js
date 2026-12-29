@@ -3861,8 +3861,8 @@
         st.broken = true;
         if (ev.text === "fixed") st.brokenFixed = true;
         st.locked = false;
-        st.wedged = false;
-        st.c2 = false;
+        if (ev.text !== "lock_only" && !ev.keep_wedge) st.wedged = false;
+        if (ev.gadget === "c2" || ev.text === "detached") st.c2 = false;
         st.breachTime = ev.t;
         st.breachHasCone = (ev.gadget === "c2" && ev.radius > 0 && ev.angle > 0);
         if (ev.text === "detached") {
@@ -3898,7 +3898,7 @@
         st.open = true;
         st.partial = false;
         st.locked = false;
-        st.wedged = false;
+        if (!ev.keep_wedge) st.wedged = false;
         st.c2 = false;
         if (st.breachTime < 0) st.breachTime = ev.t;
         if (ev.gadget === "c2" && ev.radius > 0 && ev.angle > 0) st.breachHasCone = true;
