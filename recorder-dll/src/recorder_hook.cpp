@@ -385,8 +385,18 @@ struct ScopedReadableRegionCache {
     }
 };
 
-static int32_t g_smCheckDepth = 0;
-static int32_t g_smCheckVisits = 0;
+static constexpr int32_t kSmGuardSlotCount = 3; // 0=LineCheck(Zero), 1=LineCheck(Extent), 2=PointCheck
+static constexpr int32_t kMaxSmDepth = 256;
+static constexpr int32_t kMaxSmVisits = 8192;
+
+static int32_t g_smCheckDepth[kSmGuardSlotCount] = {};
+static int32_t g_smCheckVisits[kSmGuardSlotCount] = {};
+static inline void ResetSmCheckCounters() noexcept {
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        g_smCheckDepth[i] = 0;
+        g_smCheckVisits[i] = 0;
+    }
+}
 static int32_t g_activeTaserCaptureDepth = 0;
 static AActor* g_activeTaserVictim = nullptr;
 static int32_t g_activeDoorRpcDepth = 0;
@@ -404,8 +414,7 @@ static bool GuardedRun(const char* site, Fn&& fn) {
     if (!ok) {
         // VEH longjmp bypasses RAII destructors -> unconditionally reset active page-cache & StaticMesh depth counters!
         ResetReadableRegionCache();
-        g_smCheckDepth = 0;
-        g_smCheckVisits = 0;
+        ResetSmCheckCounters();
         const int64_t nowQpc = QpcNow();
         ++g_roundCacheEpoch; // Always invalidate UClass*/UFunction* caches after any fault!
         const int32_t total = g_faultTotalCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -777,11 +786,12 @@ static bool g_flashUsesIndoorRadius = false; // Auto-detected from loaded SwatEq
 static DetourPatch g_patchLevelTick;
 static DetourPatch g_patchProcessEvent;
 static DetourPatch g_patchFarMoveActor;
-static DetourPatch g_patchSmCheckNode;
-static FnStaticMeshCheckNode g_origSmCheckNode = nullptr;
+static DetourPatch g_patchSmCheckNodes[kSmGuardSlotCount];
+static FnStaticMeshCheckNode g_origSmCheckNodes[kSmGuardSlotCount] = {};
 static int32_t g_smCollisionNodesOff = -1;
 static DWORD g_gameThreadId = 0;
 static std::atomic<uint64_t> g_smCycleGuardsHit{0};
+static std::atomic<uint64_t> g_smCycleGuardsHitBySlot[kSmGuardSlotCount] = {};
 
 static bool IsAddressInModuleRec(HMODULE mod, const void* addr) noexcept {
     if (!mod || !addr) return false;
@@ -811,24 +821,35 @@ static uint8_t* ResolveLocalJumpThunkRec(HMODULE mod, void* addr) noexcept {
     return p;
 }
 
-static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNode(void* checkObj, uint32_t nodeIdx) {
-    if (g_gameThreadId != 0 && GetCurrentThreadId() != g_gameThreadId) {
-        return g_origSmCheckNode(checkObj, nodeIdx);
+static const char* SmGuardSlotName(int slot) noexcept {
+    switch (slot) {
+        case 0: return "LineCheck(Zero)";
+        case 1: return "LineCheck(Extent)";
+        case 2: return "PointCheck";
+        default: return "Unknown";
     }
-    if (g_smCheckDepth <= 0) {
-        g_smCheckDepth = 0;
-        g_smCheckVisits = 0;
+}
+
+template <int Slot>
+static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNodeT(void* checkObj, uint32_t nodeIdx) {
+    if (g_gameThreadId != 0 && GetCurrentThreadId() != g_gameThreadId) {
+        return g_origSmCheckNodes[Slot](checkObj, nodeIdx);
+    }
+    int32_t& depth = g_smCheckDepth[Slot];
+    int32_t& visits = g_smCheckVisits[Slot];
+    if (depth <= 0) {
+        depth = 0;
+        visits = 0;
     }
     // Guard against corrupted cyclic StaticMesh collision BSP trees in custom maps
     // (UE2 stores FStaticMeshCollisionNode child indices as uint16_t; >65535 nodes wrap into a cycle
-    // and overflow the 2MB thread stack in ~6887 frames inside Engine.dll).
-    constexpr int32_t kMaxSmDepth = 128;
-    constexpr int32_t kMaxSmVisits = 2048;
-    if (g_smCheckDepth >= kMaxSmDepth || g_smCheckVisits >= kMaxSmVisits) {
-        const uint64_t n = g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n == 1) {
-            RecLog("SmCycleGuard intercepted corrupted cyclic StaticMesh collision tree (depth=%d visits=%d) — prevented stack overflow!",
-                   g_smCheckDepth, g_smCheckVisits);
+    // and overflow the 1MB thread stack inside Engine.dll across LineCheck(Zero), LineCheck(Extent), and PointCheck).
+    if (depth >= kMaxSmDepth || visits >= kMaxSmVisits) {
+        const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
+        g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+        if (slotHits == 1) {
+            RecLog("SmCycleGuard[%s] intercepted corrupted cyclic StaticMesh collision tree (depth=%d visits=%d) — prevented stack overflow!",
+                   SmGuardSlotName(Slot), depth, visits);
         }
         return 0; // Base-case "no hit on this branch"
     }
@@ -839,64 +860,202 @@ static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNode(void* checkOb
             void* data = ReadPtr(mesh, g_smCollisionNodesOff);
             const int32_t num = ReadInt32(mesh, g_smCollisionNodesOff + 4);
             if (!IsValidPtr(data) || num <= 0 || static_cast<int32_t>(n16) >= num) {
+                const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
                 g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+                if (slotHits == 1) {
+                    RecLog("SmCycleGuard[%s] intercepted out-of-bounds StaticMesh node index (node=%u num=%d) — prevented access violation!",
+                           SmGuardSlotName(Slot), static_cast<unsigned>(n16), num);
+                }
                 return 0;
             }
         }
     }
-    ++g_smCheckDepth;
-    ++g_smCheckVisits;
-    const int32_t res = g_origSmCheckNode(checkObj, nodeIdx);
-    if (g_smCheckDepth > 0) --g_smCheckDepth;
+    ++depth;
+    ++visits;
+    const int32_t res = g_origSmCheckNodes[Slot](checkObj, nodeIdx);
+    if (depth > 0) --depth;
     return res;
 }
 
-static void InstallStaticMeshCycleGuardRec(HMODULE hEngine) {
-    if (!hEngine || g_patchSmCheckNode.active) return;
-    void* procSmLC = reinterpret_cast<void*>(
-        GetProcAddress(hEngine, "?LineCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@22KK@Z"));
-    if (!procSmLC) return;
-    uint8_t* realSmLC = ResolveLocalJumpThunkRec(hEngine, procSmLC);
-    if (!realSmLC || !IsAddressInModuleRec(hEngine, realSmLC)) return;
+static bool ValidateStaticMeshCheckNodeThunkRec(HMODULE hEngine, uint8_t* calleeThunk, int32_t& outNodesOff) noexcept {
+    if (!calleeThunk || !IsAddressInModuleRec(hEngine, calleeThunk) || calleeThunk[0] != 0xE9) return false;
+    uint8_t* realFn = ResolveLocalJumpThunkRec(hEngine, calleeThunk);
+    if (!realFn || !IsAddressInModuleRec(hEngine, realFn)) return false;
 
-    // Locate `push 0; mov ecx, eax; call CheckNodeThunk` (6A 00 8B C8 E8 rel32) inside UStaticMesh::LineCheck.
-    // Both Vanilla 1.1 and TSS route both entry & recursive calls through this 5-byte 0xE9 ILT thunk,
-    // allowing atomic lock-free InstallChainedJmpDetour() and clean coexistence with winmm.dll!
-    uint8_t* checkNodeThunk = nullptr;
-    for (size_t i = 0; i + 9 <= 0x260; ++i) {
-        if (realSmLC[i] == 0x6A && realSmLC[i + 1] == 0x00 &&
-            realSmLC[i + 2] == 0x8B && realSmLC[i + 3] == 0xC8 &&
-            realSmLC[i + 4] == 0xE8) {
-            int32_t rel = 0;
-            std::memcpy(&rel, realSmLC + i + 5, sizeof(rel));
-            uint8_t* callee = realSmLC + i + 9 + rel;
-            if (IsAddressInModuleRec(hEngine, callee) && callee[0] == 0xE9) {
-                checkNodeThunk = callee;
-                break;
-            }
+    // Coexistence with winmm.dll (Swat4MapScan) or another plugin that already chained onto this Engine.dll ILT thunk:
+    // If calleeThunk's 0xE9 jump already points outside Engine.dll into valid code, ResolveLocalJumpThunkRec stops at calleeThunk.
+    if (realFn == calleeThunk) {
+        int32_t rel = 0;
+        std::memcpy(&rel, calleeThunk + 1, sizeof(rel));
+        uint8_t* extTarget = calleeThunk + 5 + rel;
+        if (IsValidPtr(extTarget) && !IsAddressInModuleRec(hEngine, extTarget)) {
+            outNodesOff = -1; // Will be populated from the other unpatched sibling CheckNode slots (0x11C)
+            return true;
+        }
+        return false;
+    }
+
+    // Invariant 1: 16-bit INDEX_NONE (0xFFFF) check near function prologue (`66 81 F8..FF FF FF`)
+    bool hasIdxNoneCheck = false;
+    for (size_t i = 0; i + 5 <= 64 && IsAddressInModuleRec(hEngine, realFn + i + 4); ++i) {
+        if (realFn[i] == 0x66 && realFn[i + 1] == 0x81 &&
+            realFn[i + 2] >= 0xF8 && realFn[i + 2] <= 0xFF &&
+            realFn[i + 3] == 0xFF && realFn[i + 4] == 0xFF) {
+            hasIdxNoneCheck = true;
+            break;
         }
     }
-    if (!checkNodeThunk) return;
+    if (!hasIdxNoneCheck) return false;
 
-    uint8_t* realCheckNode = ResolveLocalJumpThunkRec(hEngine, checkNodeThunk);
-    if (!realCheckNode || !IsAddressInModuleRec(hEngine, realCheckNode)) return;
-
-    // Dynamically discover UStaticMesh::CollisionNodes TArray offset from `mov edx, [eax + disp32]` (8B 90 xx xx 00 00)
-    g_smCollisionNodesOff = -1;
-    for (size_t i = 0; i + 6 <= 128; ++i) {
-        if (realCheckNode[i] == 0x8B && realCheckNode[i + 1] == 0x90) {
+    // Invariant 2: `[esi+0x08]` (UStaticMesh*) -> `mov edx, [eax + disp32]` (CollisionNodes TArray, 0x11C on Vanilla & TSS)
+    int32_t nodesOff = -1;
+    for (size_t i = 0; i + 9 <= 128 && IsAddressInModuleRec(hEngine, realFn + i + 8); ++i) {
+        if (realFn[i] == 0x8B && realFn[i + 1] == 0x46 && realFn[i + 2] == 0x08 &&
+            realFn[i + 3] == 0x8B && realFn[i + 4] == 0x90) {
             int32_t disp = 0;
-            std::memcpy(&disp, realCheckNode + i + 2, sizeof(disp));
+            std::memcpy(&disp, realFn + i + 5, sizeof(disp));
             if (disp >= 0x40 && disp <= 0x400) {
-                g_smCollisionNodesOff = disp;
+                nodesOff = disp;
                 break;
             }
         }
     }
+    if (nodesOff < 0) {
+        for (size_t i = 0; i + 6 <= 128 && IsAddressInModuleRec(hEngine, realFn + i + 5); ++i) {
+            if (realFn[i] == 0x8B && realFn[i + 1] == 0x90) {
+                int32_t disp = 0;
+                std::memcpy(&disp, realFn + i + 2, sizeof(disp));
+                if (disp >= 0x40 && disp <= 0x400) {
+                    nodesOff = disp;
+                    break;
+                }
+            }
+        }
+    }
+    if (nodesOff < 0) return false;
 
-    InstallChainedJmpDetour(g_patchSmCheckNode, checkNodeThunk,
-                            reinterpret_cast<void*>(&DetourStaticMeshCheckNode),
-                            *reinterpret_cast<void**>(&g_origSmCheckNode));
+    // Invariant 3: Self-recursive `call rel32` back to `calleeThunk` (or `realFn`) within function body
+    bool hasSelfCall = false;
+    for (size_t i = 0; i + 5 <= 0x580 && IsAddressInModuleRec(hEngine, realFn + i + 4); ++i) {
+        if (i > 16 && realFn[i] == 0xCC && realFn[i + 1] == 0xCC && realFn[i + 2] == 0xCC) break;
+        if (realFn[i] == 0xE8) {
+            int32_t rel = 0;
+            std::memcpy(&rel, realFn + i + 1, sizeof(rel));
+            uint8_t* tgt = realFn + i + 5 + rel;
+            if (tgt == calleeThunk || tgt == realFn) {
+                hasSelfCall = true;
+                break;
+            }
+        }
+    }
+    if (!hasSelfCall) return false;
+
+    outNodesOff = nodesOff;
+    return true;
+}
+
+static uint8_t* FindStaticMeshCheckNodeThunkInFnRec(HMODULE hEngine, uint8_t* realCaller, size_t maxScan,
+                                                    bool expectEhStateStore,
+                                                    uint8_t* const* alreadyFound, int alreadyCount,
+                                                    int32_t& outNodesOff) noexcept {
+    if (!realCaller || !IsAddressInModuleRec(hEngine, realCaller)) return nullptr;
+    const size_t patLen = expectEhStateStore ? 13u : 9u;
+    for (size_t i = 0; i + patLen <= maxScan && IsAddressInModuleRec(hEngine, realCaller + i + patLen - 1); ++i) {
+        if (i > 16 && realCaller[i] == 0xCC && realCaller[i + 1] == 0xCC && realCaller[i + 2] == 0xCC) break;
+        if (realCaller[i] != 0x6A || realCaller[i + 1] != 0x00 ||
+            realCaller[i + 2] != 0x8B || realCaller[i + 3] != 0xC8) {
+            continue;
+        }
+        size_t callOff = 0;
+        if (!expectEhStateStore) {
+            if (realCaller[i + 4] != 0xE8) continue;
+            callOff = i + 4;
+        } else {
+            // `C6 45 FC xx E8 rel32` (MSVC EH state byte store between `mov ecx, eax` and `call CheckNodeThunk`)
+            if (realCaller[i + 4] != 0xC6 || realCaller[i + 5] != 0x45 || realCaller[i + 6] != 0xFC ||
+                realCaller[i + 8] != 0xE8) {
+                continue;
+            }
+            callOff = i + 8;
+        }
+        int32_t rel = 0;
+        std::memcpy(&rel, realCaller + callOff + 1, sizeof(rel));
+        uint8_t* callee = realCaller + callOff + 5 + rel;
+        bool dup = false;
+        for (int k = 0; k < alreadyCount; ++k) {
+            if (alreadyFound[k] == callee) { dup = true; break; }
+        }
+        if (dup) continue;
+        int32_t nodesOff = -1;
+        if (ValidateStaticMeshCheckNodeThunkRec(hEngine, callee, nodesOff)) {
+            outNodesOff = nodesOff;
+            return callee;
+        }
+    }
+    return nullptr;
+}
+
+static void InstallStaticMeshCycleGuardRec(HMODULE hEngine) {
+    if (!hEngine) return;
+    if (g_patchSmCheckNodes[0].active || g_patchSmCheckNodes[1].active || g_patchSmCheckNodes[2].active) return;
+
+    // Engine.dll has 3 distinct recursive FStaticMeshCollisionNode::CheckNode ILT thunks in both Vanilla 1.1 & TSS:
+    //   Slot 0: UStaticMesh::LineCheck (Zero-Extent ray: bullets, AI LOS, grenade/flash occlusion, recorder traces)
+    //   Slot 1: UStaticMesh::LineCheck (Non-Zero Extent box sweep: player/AI movement cylinders, doors, physics)
+    //   Slot 2: UStaticMesh::PointCheck (spawn/overlap box tests)
+    // All 3 share identical `__thiscall (this=checkObj, uint16_t nodeIdx)` / `ret 4` ABI, `[checkObj+0x08]=UStaticMesh*`,
+    // and `[mesh+0x11C]=CollisionNodes`, routing both entry and recursive calls through 5-byte `0xE9` ILT thunks.
+    uint8_t* thunks[kSmGuardSlotCount] = {};
+    int foundCount = 0;
+    uint8_t* foundList[kSmGuardSlotCount] = {};
+    int32_t discoveredOff = -1;
+
+    auto registerCandidate = [&](int slot, uint8_t* thunk, int32_t nodesOff) {
+        if (!thunk) return;
+        thunks[slot] = thunk;
+        foundList[foundCount++] = thunk;
+        if (discoveredOff < 0) discoveredOff = nodesOff;
+    };
+
+    if (void* procSmLC = reinterpret_cast<void*>(
+            GetProcAddress(hEngine, "?LineCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@22KK@Z"))) {
+        uint8_t* realSmLC = ResolveLocalJumpThunkRec(hEngine, procSmLC);
+        if (realSmLC && IsAddressInModuleRec(hEngine, realSmLC)) {
+            int32_t off0 = -1;
+            uint8_t* t0 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmLC, 0x400, false, foundList, foundCount, off0);
+            if (!t0) t0 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmLC, 0x400, true, foundList, foundCount, off0);
+            registerCandidate(0, t0, off0);
+
+            int32_t off1 = -1;
+            uint8_t* t1 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmLC, 0x400, true, foundList, foundCount, off1);
+            if (!t1) t1 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmLC, 0x400, false, foundList, foundCount, off1);
+            registerCandidate(1, t1, off1);
+        }
+    }
+
+    if (void* procSmPC = reinterpret_cast<void*>(
+            GetProcAddress(hEngine, "?PointCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@2K@Z"))) {
+        uint8_t* realSmPC = ResolveLocalJumpThunkRec(hEngine, procSmPC);
+        if (realSmPC && IsAddressInModuleRec(hEngine, realSmPC)) {
+            int32_t off2 = -1;
+            uint8_t* t2 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmPC, 0x200, true, foundList, foundCount, off2);
+            if (!t2) t2 = FindStaticMeshCheckNodeThunkInFnRec(hEngine, realSmPC, 0x200, false, foundList, foundCount, off2);
+            registerCandidate(2, t2, off2);
+        }
+    }
+
+    g_smCollisionNodesOff = discoveredOff;
+
+    void* const detours[kSmGuardSlotCount] = {
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<0>),
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<1>),
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<2>),
+    };
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        if (!thunks[i]) continue;
+        InstallChainedJmpDetour(g_patchSmCheckNodes[i], thunks[i], detours[i],
+                                *reinterpret_cast<void**>(&g_origSmCheckNodes[i]));
+    }
 }
 
 static UObject* SafeGetOuter(const UObject* obj) noexcept {
@@ -13908,8 +14067,7 @@ static void SampleWorldTick(ULevel* level) {
 // ============================================================================
 static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tickType, float deltaSeconds) {
     if (g_gameThreadId == 0) g_gameThreadId = GetCurrentThreadId();
-    g_smCheckDepth = 0;
-    g_smCheckVisits = 0;
+    ResetSmCheckCounters();
     g_activeTaserCaptureDepth = 0;
     g_activeTaserVictim = nullptr;
     g_activeDoorRpcDepth = 0;
@@ -13917,8 +14075,7 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
     if (g_origLevelTick) {
         g_origLevelTick(self, tickType, deltaSeconds);
     }
-    g_smCheckDepth = 0;
-    g_smCheckVisits = 0;
+    ResetSmCheckCounters();
     g_activeTaserCaptureDepth = 0;
     g_activeTaserVictim = nullptr;
     g_activeDoorRpcDepth = 0;
@@ -16458,8 +16615,17 @@ bool TryInstallRecorderHooks() {
 
     InstallStaticMeshCycleGuardRec(hEngine);
 
+    int smGuardCount = 0;
+    unsigned smGuardMask = 0;
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        if (g_patchSmCheckNodes[i].active) {
+            ++smGuardCount;
+            smGuardMask |= (1u << i);
+        }
+    }
+
     g_hooksInstalled.store(true, std::memory_order_release);
-    RecLog("Swat4ReplayRec (msimg32.dll) active: Instance='%s' ServerTag='%s' WorkDir='%s' DllDir='%s' Hz=%.1f Suspects=%d Hostages=%d Officers=%d Gadgets=%d Loadouts=%d SingleLineCheck=%p PointRegion=%p RwoSameZone=%d FlashIndoorRad=%d FarMoveActor=%p SmCycleGuard=%d(off=0x%X) VEH=%p",
+    RecLog("Swat4ReplayRec (msimg32.dll) active: Instance='%s' ServerTag='%s' WorkDir='%s' DllDir='%s' Hz=%.1f Suspects=%d Hostages=%d Officers=%d Gadgets=%d Loadouts=%d SingleLineCheck=%p PointRegion=%p RwoSameZone=%d FlashIndoorRad=%d FarMoveActor=%p SmCycleGuard=%d/3(mask=0x%X off=0x%X depth=%d visits=%d) VEH=%p",
            WideToUtf8(g_cfg.instanceKey).c_str(), WideToUtf8(g_cfg.serverTag).c_str(),
            WideToUtf8(GetWorkDirectory()).c_str(), WideToUtf8(GetDllDirectory()).c_str(),
            g_cfg.sampleHz, g_cfg.recordSuspects ? 1 : 0, g_cfg.recordHostages ? 1 : 0,
@@ -16468,8 +16634,9 @@ bool TryInstallRecorderHooks() {
            reinterpret_cast<void*>(g_fnPointRegion), g_rwoUsesSameZone ? 1 : 0,
            g_flashUsesIndoorRadius ? 1 : 0,
            reinterpret_cast<void*>(g_origFarMoveActor),
-           g_patchSmCheckNode.active ? 1 : 0,
+           smGuardCount, smGuardMask,
            g_smCollisionNodesOff >= 0 ? static_cast<unsigned>(g_smCollisionNodesOff) : 0u,
+           kMaxSmDepth, kMaxSmVisits,
            g_vehHandle);
     return true;
 }
@@ -16501,7 +16668,9 @@ void FlushActiveRoundOnExit() {
 
 void ShutdownRecorderHooks() {
     WinLockGuard lk(g_hookLock);
-    RemoveDetour(g_patchSmCheckNode);
+    for (int i = kSmGuardSlotCount - 1; i >= 0; --i) {
+        RemoveDetour(g_patchSmCheckNodes[i]);
+    }
     RemoveDetour(g_patchFarMoveActor);
     RemoveDetour(g_patchProcessEvent);
     RemoveDetour(g_patchLevelTick);
