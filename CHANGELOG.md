@@ -9,11 +9,11 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ## [2026-12-31]
 
-### Changed
-- Expanded the recorder's `SmCycleGuard` corrupted-StaticMesh protection to cover all 3 independent recursive collision-tree entry points in `Engine.dll` (zero-extent ray `LineCheck`, non-zero-extent box-sweep `LineCheck`, and `PointCheck`), raising per-query recursion depth and node-visit caps to `256` / `8192` with independent per-slot counters.
-
 ### Added
 - Added 3-invariant ILT thunk self-validation and bidirectional chained coexistence with `winmm.dll` (`Swat4MapScan`), preventing custom-map corrupted StaticMesh collision trees from causing `0xC00000FD` stack overflows or out-of-bounds node crashes during player/AI movement sweeps and point checks.
+
+### Changed
+- Expanded the recorder's `SmCycleGuard` corrupted-StaticMesh protection to cover all 3 independent recursive collision-tree entry points in `Engine.dll` (zero-extent ray `LineCheck`, non-zero-extent box-sweep `LineCheck`, and `PointCheck`), raising per-query recursion depth and node-visit caps to `256` / `8192` with independent per-slot counters.
 
 ---
 
