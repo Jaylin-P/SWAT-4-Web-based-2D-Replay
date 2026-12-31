@@ -14,6 +14,11 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ### Changed
 - Expanded the recorder's `SmCycleGuard` corrupted-StaticMesh protection to cover all 3 independent recursive collision-tree entry points in `Engine.dll` (zero-extent ray `LineCheck`, non-zero-extent box-sweep `LineCheck`, and `PointCheck`), raising per-query recursion depth and node-visit caps to `256` / `8192` with independent per-slot counters.
+- Added a fixed `5.0`-second multiplayer post-end tail buffer in the recorder: when a multiplayer round enters post-mission wrap-up (`bAlreadyEnded=1` while still in `MidGame` with `NetRoundInProgress=1`), recording continues for `5.0` seconds to capture the deciding shot, mid-air grenade detonations, and aftermath, while immediately finalizing early on `PostGame`, map change, quick round reset, all players leaving, or round restart; Single-Player Career stays at `0`-second immediate finalize after sampling the final tick.
+
+### Fixed
+- Fixed modded instant-fail CO-OP servers (as well as PVP deciding kills/VIP/bomb ends and Single-Player Career) triggering round-end on the same tick causing the recorder (including mid-tick `ProcessEvent` round-end hooks) to close the archive before sampling units/weapons/deaths, swallowing the fatal shot and death frame.
+- Fixed `GRI.RoundTime` jumping (e.g., `0 → 30`) upon entering `GAMESTATE_PostGame` countdown spuriously triggering `round_timer_reset` to bypass final-tick sampling or prematurely unlock `mpPostRoundBlock`, and ensured `ShutdownRecorderHooks` and Single-Player `SwatGamePlayerController.Destroyed` flush `round_end` cleanly when interrupting an ending round.
 
 ---
 

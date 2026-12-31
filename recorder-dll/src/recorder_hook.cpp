@@ -3535,6 +3535,11 @@ struct ActiveSession {
     uint8_t lastMpGameState = 0;
     bool clockAnchored = false;
     bool forceInvRefresh = false;
+    int64_t mpEndTailStartQpc = 0;       // Non-zero during 5.0s MP post-end tail while bAlreadyEnded==1 && MidGame && NetInProg
+    bool mpEndTailSawAlreadyEnded = false;
+    bool mpEndTailTriggeredByProcEv = false;
+    bool spEndTriggeredByProcEv = false;
+    bool forceFinalSampleTick = false;   // Set by ProcessEvent(isRoundEnd) so DetourLevelTick samples THIS tick immediately!
 
     std::unique_ptr<RoundArchive> arch;
     std::unordered_map<AActor*, size_t> unitByPtr;
@@ -3776,9 +3781,72 @@ static std::string ResolveLiveServerName(AActor* levelInfo, const ClassOffsets& 
     return {};
 }
 
+static constexpr int64_t kMpPostEndTailUs = 5000000LL; // Fixed 5.0s MP post-end tail buffer while bAlreadyEnded==1 && MidGame && NetInProg
+
+enum class MpEndDecision : uint8_t {
+    Continue = 0,          // Normal live gameplay
+    EnterOrContinueTail,   // bAlreadyEnded==1 (or ProcessEvent isRoundEnd) while still MidGame + NetInProg, < 5.0s elapsed
+    FinalizeAfterSample,   // Hard end (PostGame / !NetInProg / non-MidGame) OR 5.0s tail expired -> sample this tick FIRST, then close
+    FinalizeBeforeSample   // Custom-mod edge case: bAlreadyEnded flipped 1->0 mid-tail without GameMode ptr change -> close old round first
+};
+
+struct MpEndEvalInput {
+    bool hasNetRoundInProg = false;
+    bool lastNetRoundInProg = false;
+    bool curNetRoundInProg = true;
+    uint8_t curGameState = 0;         // 4 = GAMESTATE_MidGame, 5 = GAMESTATE_PostGame
+    bool curAlreadyEnded = false;
+    bool tailActive = false;
+    bool tailSawAlreadyEnded = false;
+    bool tailTriggeredByProcEv = false;
+    int64_t tailElapsedUs = 0;
+    int64_t tailMaxUs = kMpPostEndTailUs;
+};
+
+static inline MpEndDecision EvaluateMpRoundEndTick(const MpEndEvalInput& in) noexcept {
+    const bool netDropped = in.hasNetRoundInProg && !in.curNetRoundInProg &&
+                            (in.lastNetRoundInProg || in.tailActive);
+    const bool stateEnded = (in.curGameState == 5u) ||
+                            (in.tailActive && in.curGameState != 0u && in.curGameState != 4u);
+    if (netDropped || stateEnded) {
+        return MpEndDecision::FinalizeAfterSample;
+    }
+    if (in.tailActive && in.tailSawAlreadyEnded && !in.curAlreadyEnded) {
+        return MpEndDecision::FinalizeBeforeSample;
+    }
+    const bool softEnded = in.curAlreadyEnded || in.tailTriggeredByProcEv || in.tailActive;
+    if (!softEnded) {
+        return MpEndDecision::Continue;
+    }
+    if (in.tailActive && in.tailElapsedUs >= in.tailMaxUs) {
+        return MpEndDecision::FinalizeAfterSample;
+    }
+    return MpEndDecision::EnterOrContinueTail;
+}
+
+static inline void AppendRoundEndEventIfMissing(RoundArchive& arch, int32_t tMs) {
+    if (!arch.events.empty() && arch.events.back().type == "round_end") return;
+    ReplayEvent ev{};
+    ev.tMs = tMs;
+    ev.type = "round_end";
+    arch.events.push_back(std::move(ev));
+}
+
+static inline void ResetRoundEndTailState() noexcept {
+    g_sess.mpEndTailStartQpc = 0;
+    g_sess.mpEndTailSawAlreadyEnded = false;
+    g_sess.mpEndTailTriggeredByProcEv = false;
+    g_sess.spEndTriggeredByProcEv = false;
+    g_sess.forceFinalSampleTick = false;
+}
+
 static void BeginNewRound(ULevel* level, AActor* levelInfo, const std::string& mapName, const char* reason) {
     if (g_sess.arch) {
         g_sess.arch->durationMs = CurRoundMs();
+        if (g_sess.clockAnchored &&
+            (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv)) {
+            AppendRoundEndEventIfMissing(*g_sess.arch, g_sess.arch->durationMs);
+        }
         if (g_sess.clockAnchored &&
             g_sess.arch->durationMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
             !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
@@ -3790,6 +3858,7 @@ static void BeginNewRound(ULevel* level, AActor* levelInfo, const std::string& m
             g_sess.arch.reset();
         }
     }
+    ResetRoundEndTailState();
 
     // Drop UClass* / UFunction* caches across round/map boundaries so UE2 CollectGarbage()
     // never leaves stale pointers behind across multi-round Career/Server reloads!
@@ -10034,6 +10103,9 @@ static void FlushAndLatchLevelTeardown(const char* reason, bool syncSpWrite) {
     if (g_sess.arch && g_sess.clockAnchored) {
         const int32_t durMs = CurRoundMs();
         g_sess.arch->durationMs = durMs;
+        if (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv) {
+            AppendRoundEndEventIfMissing(*g_sess.arch, durMs);
+        }
         RecLog("Round #%d flushing early on %s (map='%s' dur=%.1fs units=%zu frames=%zu)",
                g_sess.roundCounter, reason ? reason : "level_change",
                g_sess.mapName.c_str(), durMs * 0.001f,
@@ -10050,6 +10122,7 @@ static void FlushAndLatchLevelTeardown(const char* reason, bool syncSpWrite) {
     } else {
         g_sess.arch.reset();
     }
+    ResetRoundEndTailState();
     g_sess.level = nullptr;
     g_sess.lastLevelInfo = nullptr;
     g_sess.lastLevelChangeOff = -1;
@@ -10186,6 +10259,10 @@ static void SampleWorldTick(ULevel* level) {
     uint8_t curGameState = 0;
     bool curAlreadyEnded = false;
     bool mpWaitingForPlayers = false;
+    bool finalizeMpRoundAfterSample = false;
+    const char* mpFinalizeReason = nullptr;
+    bool finalizeSpRoundAfterSample = false;
+    UObject* spEndGameObj = nullptr;
     if (lco.offGRI >= 0) {
         UObject* gri = static_cast<UObject*>(ReadPtr(levelInfo, lco.offGRI));
         if (IsValidPtr(gri)) {
@@ -10232,14 +10309,13 @@ static void SampleWorldTick(ULevel* level) {
                         const int32_t endMs = CurRoundMs();
                         RecLog("Round #%d ended on MP GameMode reset (dur=%.1fs units=%zu frames=%zu)",
                                g_sess.arch->roundNumber, endMs * 0.001f, g_sess.arch->units.size(), g_sess.arch->frames.size());
-                        ReplayEvent ev{};
-                        ev.tMs = endMs; ev.type = "round_end";
-                        g_sess.arch->events.push_back(std::move(ev));
+                        AppendRoundEndEventIfMissing(*g_sess.arch, endMs);
                         g_sess.arch->durationMs = endMs;
                         EnqueueRoundArchive(std::move(g_sess.arch));
                     } else {
                         g_sess.arch.reset();
                     }
+                    ResetRoundEndTailState();
                     g_sess.mpPostRoundBlock = false;
                     g_sess.initialSnapshotDone = false;
                     g_sess.hasHumanPlayer = false;
@@ -10256,29 +10332,54 @@ static void SampleWorldTick(ULevel* level) {
                         g_sess.mpPostRoundBlock = false;
                     }
                 }
-                const bool mpEndedNow =
-                    (mpHasNetRoundInProg && g_sess.lastNetRoundInProg && !mpNetRoundInProg) ||
-                    (curGameState == 5u) || // GAMESTATE_PostGame
-                    curAlreadyEnded;
-                if (mpEndedNow && g_sess.arch && g_sess.clockAnchored) {
-                    const uint64_t nowW = GetTickCount64();
-                    if (nowW - g_sess.lastRoundEndWallMs > 1500) {
-                        g_sess.lastRoundEndWallMs = nowW;
-                        const int32_t endMs = CurRoundMs();
-                        RecLog("Round #%d ended in MP (NetInProg=%d SwatGameState=%u bAlreadyEnded=%d dur=%.1fs units=%zu frames=%zu)",
+
+                const bool tailActiveNow = (g_sess.mpEndTailStartQpc != 0);
+                const bool needTailQpc = tailActiveNow || curAlreadyEnded || g_sess.mpEndTailTriggeredByProcEv;
+                const int64_t evalQpc = needTailQpc ? QpcNow() : 0;
+                MpEndEvalInput evalIn{};
+                evalIn.hasNetRoundInProg = mpHasNetRoundInProg;
+                evalIn.lastNetRoundInProg = g_sess.lastNetRoundInProg;
+                evalIn.curNetRoundInProg = mpNetRoundInProg;
+                evalIn.curGameState = curGameState;
+                evalIn.curAlreadyEnded = curAlreadyEnded;
+                evalIn.tailActive = tailActiveNow;
+                evalIn.tailSawAlreadyEnded = g_sess.mpEndTailSawAlreadyEnded;
+                evalIn.tailTriggeredByProcEv = g_sess.mpEndTailTriggeredByProcEv;
+                evalIn.tailElapsedUs = tailActiveNow ? QpcUs(evalQpc - g_sess.mpEndTailStartQpc) : 0;
+                evalIn.tailMaxUs = kMpPostEndTailUs;
+                const MpEndDecision mpDecision = (g_sess.arch && g_sess.clockAnchored)
+                    ? EvaluateMpRoundEndTick(evalIn)
+                    : MpEndDecision::Continue;
+
+                if (mpDecision == MpEndDecision::EnterOrContinueTail) {
+                    if (g_sess.mpEndTailStartQpc == 0) {
+                        g_sess.mpEndTailStartQpc = evalQpc;
+                        RecLog("Round #%d entered MP post-end tail (NetInProg=%d SwatGameState=%u bAlreadyEnded=%d tail=%.1fs dur=%.1fs)",
                                g_sess.arch->roundNumber, mpNetRoundInProg ? 1 : 0,
                                static_cast<unsigned>(curGameState), curAlreadyEnded ? 1 : 0,
-                               endMs * 0.001f, g_sess.arch->units.size(), g_sess.arch->frames.size());
-                        ReplayEvent ev{};
-                        ev.tMs = endMs; ev.type = "round_end";
-                        g_sess.arch->events.push_back(std::move(ev));
-                        g_sess.arch->durationMs = endMs;
-                        EnqueueRoundArchive(std::move(g_sess.arch));
-                        g_sess.initialSnapshotDone = false;
-                        g_sess.hasHumanPlayer = false;
-                        g_sess.clockAnchored = false;
-                        g_sess.mpPostRoundBlock = true;
+                               kMpPostEndTailUs * 1e-6f, CurRoundMs() * 0.001f);
                     }
+                    if (curAlreadyEnded) g_sess.mpEndTailSawAlreadyEnded = true;
+                } else if (mpDecision == MpEndDecision::FinalizeAfterSample) {
+                    finalizeMpRoundAfterSample = true;
+                    mpFinalizeReason = (tailActiveNow && evalIn.tailElapsedUs >= evalIn.tailMaxUs &&
+                                        curGameState == 4u && (!mpHasNetRoundInProg || mpNetRoundInProg))
+                        ? "tail_elapsed"
+                        : "state_or_net_end";
+                } else if (mpDecision == MpEndDecision::FinalizeBeforeSample) {
+                    const int32_t endMs = CurRoundMs();
+                    RecLog("Round #%d ended on MP bAlreadyEnded reset during tail (dur=%.1fs units=%zu frames=%zu)",
+                           g_sess.arch->roundNumber, endMs * 0.001f, g_sess.arch->units.size(), g_sess.arch->frames.size());
+                    AppendRoundEndEventIfMissing(*g_sess.arch, endMs);
+                    g_sess.arch->durationMs = endMs;
+                    EnqueueRoundArchive(std::move(g_sess.arch));
+                    ResetRoundEndTailState();
+                    g_sess.mpPostRoundBlock = false;
+                    g_sess.initialSnapshotDone = false;
+                    g_sess.hasHumanPlayer = false;
+                    g_sess.clockAnchored = false;
+                    g_sess.lastRoundEndWallMs = GetTickCount64();
+                    BeginNewRound(level, levelInfo, mapName, "already_ended_reset");
                 } else if (!g_sess.lastNetRoundInProg && mpHasNetRoundInProg && mpNetRoundInProg) {
                     g_sess.mpPostRoundBlock = false;
                     if (!g_sess.arch || !g_sess.clockAnchored) {
@@ -10293,42 +10394,38 @@ static void SampleWorldTick(ULevel* level) {
                 if (mpHasNetRoundInProg) g_sess.lastNetRoundInProg = mpNetRoundInProg;
                 if (curGameState != 0) g_sess.lastMpGameState = curGameState;
             } else {
-                const bool spEnded = (curAlreadyEnded || curGameState == 5u);
+                const bool spEnded = (curAlreadyEnded || curGameState == 5u || g_sess.spEndTriggeredByProcEv);
                 if (spEnded && g_sess.arch && g_sess.clockAnchored) {
-                    const uint64_t nowW = GetTickCount64();
-                    g_sess.lastRoundEndWallMs = nowW;
-                    const int32_t endMs = CurRoundMs();
-                    RecLog("Round #%d ended in Standalone Career (bAlreadyEnded=%d SwatGameState=%u dur=%.1fs units=%zu frames=%zu)",
-                           g_sess.arch->roundNumber, curAlreadyEnded ? 1 : 0,
-                           static_cast<unsigned>(curGameState), endMs * 0.001f,
-                           g_sess.arch->units.size(), g_sess.arch->frames.size());
-                    ReplayEvent ev{};
-                    ev.tMs = endMs; ev.type = "round_end";
-                    g_sess.arch->events.push_back(std::move(ev));
-                    g_sess.arch->durationMs = endMs;
-                    EnqueueRoundArchive(std::move(g_sess.arch));
-                    g_sess.endedStandaloneLevel = level;
-                    g_sess.endedStandaloneGame = game;
-                    g_sess.endedStandaloneTs = (curLevelTsNow >= 0.0f) ? curLevelTsNow : g_sess.lastLevelTimeSec;
-                    g_sess.initialSnapshotDone = false;
-                    g_sess.hasHumanPlayer = false;
-                    g_sess.clockAnchored = false;
-                    g_sess.lastSampleQpc = QpcNow();
-                    return;
+                    // Defer finalization until AFTER this tick's full unit/weapon/death/objective sampling completes!
+                    finalizeSpRoundAfterSample = true;
+                    spEndGameObj = game;
                 }
             }
         }
     }
 
     // Check GRI.RoundTime jump (MP quick round restart without map reload!)
+    // CRITICAL: Never treat PostGameTimeLimit / MPMissionReadyTime countdowns (e.g. RoundTime jumping 0->30 when
+    // entering GAMESTATE_PostGame or PreGame) as a live round restart, or it would cancel finalizeMpRoundAfterSample
+    // on MPPostMissionTime<5s servers and spuriously unlock mpPostRoundBlock during PostGame!
     if (lco.offGRI >= 0) {
         UObject* gri = static_cast<UObject*>(ReadPtr(levelInfo, lco.offGRI));
         if (IsValidPtr(gri)) {
             const auto& gco = GetClassOffsets(g_fnGetClass(gri));
             if (gco.offRoundTime >= 0) {
                 const int32_t rt = ReadInt32(gri, gco.offRoundTime);
-                if (g_sess.lastRoundTimeSec >= 0 && rt > g_sess.lastRoundTimeSec + 15 &&
+                const bool allowRoundTimerReset =
+                    !finalizeMpRoundAfterSample &&
+                    !finalizeSpRoundAfterSample &&
+                    !curAlreadyEnded &&
+                    !(curGameState != 0 && curGameState != 4u) &&
+                    !(mpHasNetRoundInProg && !mpNetRoundInProg);
+                if (allowRoundTimerReset &&
+                    g_sess.lastRoundTimeSec >= 0 && rt > g_sess.lastRoundTimeSec + 15 &&
                     (!g_sess.arch || CurRoundMs() > 5000)) {
+                    if (g_sess.arch && g_sess.clockAnchored && g_sess.mpEndTailStartQpc != 0) {
+                        AppendRoundEndEventIfMissing(*g_sess.arch, CurRoundMs());
+                    }
                     g_sess.mpPostRoundBlock = false;
                     BeginNewRound(level, levelInfo, mapName, "round_timer_reset");
                 }
@@ -10362,7 +10459,8 @@ static void SampleWorldTick(ULevel* level) {
     g_sess.lastFastPollQpc = nowQpc;
 
     // Single-Player (NetMode==0) ESC-pause freeze: stop replay timeline while paused so replays never contain dead pause gaps!
-    if (netMode == 0) {
+    // Skip pause return when finalizing the SP round so UE2's PostGame pause never swallows the final authoritative frame!
+    if (netMode == 0 && !finalizeSpRoundAfterSample) {
         bool pausedNow = false;
         if (lco.offPauser >= 0 && IsValidPtr(ReadPtr(levelInfo, lco.offPauser))) {
             pausedNow = true;
@@ -10655,8 +10753,14 @@ static void SampleWorldTick(ULevel* level) {
                g_sess.arch->roundNumber, curAliveHumanPlayers, mapName.c_str(), g_sess.arch->mode.c_str(),
                g_sess.arch->serverName.c_str());
     } else if (curConnectedHumanPlayers == 0) {
-        // All human players disconnected (Controller gone; lingering dead corpses do NOT count) -> auto-save after 3s grace
-        if (g_sess.humanEmptySinceMs == 0) {
+        if (finalizeSpRoundAfterSample || finalizeMpRoundAfterSample) {
+            // Already scheduled to finalize right after sampling this tick!
+        } else if (g_sess.mpEndTailStartQpc != 0) {
+            // Round already ended and all human players left during the 5.0s tail -> finish sampling this tick and close immediately!
+            finalizeMpRoundAfterSample = true;
+            mpFinalizeReason = "all_humans_left_in_tail";
+        } else if (g_sess.humanEmptySinceMs == 0) {
+            // All human players disconnected (Controller gone; lingering dead corpses do NOT count) -> auto-save after 3s grace
             g_sess.humanEmptySinceMs = nowMs;
         } else if ((nowMs - g_sess.humanEmptySinceMs) >= 3000) {
             const int32_t dur = CurRoundMs();
@@ -10664,6 +10768,7 @@ static void SampleWorldTick(ULevel* level) {
                    mapName.c_str(), dur * 0.001f, g_sess.arch->units.size(), g_sess.arch->frames.size());
             g_sess.arch->durationMs = dur;
             EnqueueRoundArchive(std::move(g_sess.arch));
+            ResetRoundEndTailState();
             g_sess.initialSnapshotDone = false;
             g_sess.hasHumanPlayer = false;
             g_sess.clockAnchored = false;
@@ -14060,6 +14165,53 @@ static void SampleWorldTick(ULevel* level) {
         g_sess.arch->frames.push_back(std::move(frame));
     }
     g_sess.arch->durationMs = tMs;
+
+    if (finalizeMpRoundAfterSample && g_sess.arch && g_sess.clockAnchored) {
+        const float tailSec = (g_sess.mpEndTailStartQpc != 0)
+            ? static_cast<float>(QpcUs(QpcNow() - g_sess.mpEndTailStartQpc)) * 1e-6f
+            : 0.0f;
+        g_sess.lastRoundEndWallMs = GetTickCount64();
+        RecLog("Round #%d ended in MP (%s NetInProg=%d SwatGameState=%u bAlreadyEnded=%d tail=%.2fs dur=%.1fs units=%zu frames=%zu)",
+               g_sess.arch->roundNumber,
+               mpFinalizeReason ? mpFinalizeReason : "ended",
+               mpNetRoundInProg ? 1 : 0,
+               static_cast<unsigned>(curGameState),
+               curAlreadyEnded ? 1 : 0,
+               tailSec,
+               tMs * 0.001f,
+               g_sess.arch->units.size(),
+               g_sess.arch->frames.size());
+        AppendRoundEndEventIfMissing(*g_sess.arch, tMs);
+        g_sess.arch->durationMs = tMs;
+        EnqueueRoundArchive(std::move(g_sess.arch));
+        ResetRoundEndTailState();
+        g_sess.initialSnapshotDone = false;
+        g_sess.hasHumanPlayer = false;
+        g_sess.clockAnchored = false;
+        g_sess.mpPostRoundBlock = true;
+    } else if (finalizeSpRoundAfterSample && g_sess.arch && g_sess.clockAnchored) {
+        g_sess.lastRoundEndWallMs = GetTickCount64();
+        RecLog("Round #%d ended in Standalone Career (bAlreadyEnded=%d SwatGameState=%u dur=%.1fs units=%zu frames=%zu)",
+               g_sess.arch->roundNumber,
+               curAlreadyEnded ? 1 : 0,
+               static_cast<unsigned>(curGameState),
+               tMs * 0.001f,
+               g_sess.arch->units.size(),
+               g_sess.arch->frames.size());
+        AppendRoundEndEventIfMissing(*g_sess.arch, tMs);
+        g_sess.arch->durationMs = tMs;
+        EnqueueRoundArchive(std::move(g_sess.arch));
+        ResetRoundEndTailState();
+        g_sess.endedStandaloneLevel = level;
+        g_sess.endedStandaloneGame = spEndGameObj;
+        g_sess.endedStandaloneTs = (curLevelTsNow >= 0.0f) ? curLevelTsNow : g_sess.lastLevelTimeSec;
+        g_sess.isPaused = false;
+        g_sess.pauseStartQpc = 0;
+        g_sess.initialSnapshotDone = false;
+        g_sess.hasHumanPlayer = false;
+        g_sess.clockAnchored = false;
+        g_sess.lastSampleQpc = QpcNow();
+    }
 }
 
 // ============================================================================
@@ -14138,6 +14290,10 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
     bool dueFast = false;
     bool dueProjOnly = false;
     if (!dueFull) {
+        if (g_sess.forceFinalSampleTick && g_sess.clockAnchored && g_sess.arch) {
+            g_sess.forceFinalSampleTick = false;
+            dueFull = true;
+        }
         if (!g_sess.isPaused && g_sess.forceProjDiscoverTicks > 0 && g_sess.clockAnchored && g_sess.initialSnapshotDone) {
             // Immediately capture newly spawned high-speed GL/RPG projectiles & 1st-bounce TripleBaton splits (~128Hz)!
             g_sess.forceProjDiscoverTicks--;
@@ -15105,6 +15261,9 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         if (g_sess.lastNetMode == 0 && ClassInheritsNameI(objCls, L"SwatGamePlayerController")) {
             if (g_sess.arch && g_sess.clockAnchored) {
                 g_sess.arch->durationMs = tMs;
+                if (g_sess.spEndTriggeredByProcEv) {
+                    AppendRoundEndEventIfMissing(*g_sess.arch, tMs);
+                }
                 if (tMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
                     !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
                     RecLog("Flushing Standalone round on SwatGamePlayerController.Destroyed (map='%s' dur=%.1fs units=%zu frames=%zu)",
@@ -15120,6 +15279,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                 g_sess.endedStandaloneGame = g_sess.lastGameInfo;
                 g_sess.endedStandaloneTs = g_sess.lastLevelTimeSec;
                 g_sess.arch.reset();
+                ResetRoundEndTailState();
                 g_sess.initialSnapshotDone = false;
                 g_sess.clockAnchored = false;
                 g_sess.hasHumanPlayer = false;
@@ -15144,28 +15304,30 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
         if (ClassInheritsNameI(objCls, L"SwatGameInfo") ||
             ClassInheritsNameI(objCls, L"GameMode") ||
             ClassInheritsNameI(objCls, L"SwatRepo")) {
-            const uint64_t nowW = GetTickCount64();
-            if (isRoundEnd && g_sess.arch && g_sess.clockAnchored && (nowW - g_sess.lastRoundEndWallMs) > 1500) {
-                g_sess.lastRoundEndWallMs = nowW;
-                RecLog("Round #%d ended via %s.%s (dur=%.1fs units=%zu frames=%zu)",
-                       g_sess.arch->roundNumber, GetClassNameUtf8(objCls).c_str(),
-                       WideToUtf8(std::wstring(fnW)).c_str(), tMs * 0.001f,
-                       g_sess.arch->units.size(), g_sess.arch->frames.size());
-                ReplayEvent ev{};
-                ev.tMs = tMs; ev.type = "round_end";
-                g_sess.arch->events.push_back(std::move(ev));
-                g_sess.arch->durationMs = tMs;
-                EnqueueRoundArchive(std::move(g_sess.arch));
+            if (isRoundEnd && g_sess.arch && g_sess.clockAnchored) {
+                // Defer archival to SampleWorldTick() at the end of THIS tick so the deciding shot/death/defusal is NEVER dropped!
                 if (g_sess.lastNetMode == 0) {
-                    g_sess.endedStandaloneLevel = g_sess.level;
-                    g_sess.endedStandaloneGame = g_sess.lastGameInfo;
-                    g_sess.endedStandaloneTs = g_sess.lastLevelTimeSec;
+                    if (!g_sess.spEndTriggeredByProcEv) {
+                        g_sess.spEndTriggeredByProcEv = true;
+                        g_sess.forceFinalSampleTick = true;
+                        RecLog("Round #%d SP end signaled via %s.%s -> scheduling final authoritative tick sample (dur=%.1fs)",
+                               g_sess.arch->roundNumber, GetClassNameUtf8(objCls).c_str(),
+                               WideToUtf8(std::wstring(fnW)).c_str(), tMs * 0.001f);
+                    }
                 } else {
-                    g_sess.mpPostRoundBlock = true;
+                    const bool firstSignal = (!g_sess.mpEndTailTriggeredByProcEv && g_sess.mpEndTailStartQpc == 0);
+                    g_sess.mpEndTailTriggeredByProcEv = true;
+                    if (g_sess.mpEndTailStartQpc == 0) {
+                        g_sess.mpEndTailStartQpc = QpcNow();
+                    }
+                    g_sess.forceFinalSampleTick = true;
+                    if (firstSignal) {
+                        RecLog("Round #%d MP post-end tail signaled via %s.%s (tail=%.1fs dur=%.1fs)",
+                               g_sess.arch->roundNumber, GetClassNameUtf8(objCls).c_str(),
+                               WideToUtf8(std::wstring(fnW)).c_str(),
+                               kMpPostEndTailUs * 1e-6f, tMs * 0.001f);
+                    }
                 }
-                g_sess.initialSnapshotDone = false;
-                g_sess.clockAnchored = false;
-                g_sess.hasHumanPlayer = false;
             } else if (isRoundRestart && g_sess.level && (!g_sess.arch || g_sess.clockAnchored || g_sess.mpPostRoundBlock)) {
                 g_sess.endedStandaloneLevel = nullptr;
                 g_sess.endedStandaloneGame = nullptr;
@@ -16645,6 +16807,10 @@ void FlushActiveRoundOnExit() {
     if (g_sess.arch) {
         g_sess.arch->durationMs = CurRoundMs();
         if (g_sess.clockAnchored &&
+            (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv)) {
+            AppendRoundEndEventIfMissing(*g_sess.arch, g_sess.arch->durationMs);
+        }
+        if (g_sess.clockAnchored &&
             g_sess.arch->durationMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
             !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
             RecLog("Flushing active round on server exit (dur=%.1fs units=%zu frames=%zu)",
@@ -16657,6 +16823,7 @@ void FlushActiveRoundOnExit() {
         }
         g_sess.arch.reset();
     }
+    ResetRoundEndTailState();
     {
         WinLockGuard lk(g_healthLock);
         g_health.recording = false;
@@ -16677,6 +16844,10 @@ void ShutdownRecorderHooks() {
     if (g_sess.arch) {
         g_sess.arch->durationMs = CurRoundMs();
         if (g_sess.clockAnchored &&
+            (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv)) {
+            AppendRoundEndEventIfMissing(*g_sess.arch, g_sess.arch->durationMs);
+        }
+        if (g_sess.clockAnchored &&
             g_sess.arch->durationMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
             !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
             RecLog("Flushing active round synchronously on shutdown (dur=%.1fs units=%zu frames=%zu)",
@@ -16685,6 +16856,7 @@ void ShutdownRecorderHooks() {
         }
         g_sess.arch.reset();
     }
+    ResetRoundEndTailState();
     {
         WinLockGuard hlk(g_healthLock);
         g_health.recording = false;
