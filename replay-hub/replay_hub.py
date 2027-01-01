@@ -179,7 +179,9 @@ class ReplayStore:
     def ingest_replay(self, raw_body: bytes, server_override: str = "") -> Dict[str, Any]:
         plain, gz_bytes = decompress_limited(raw_body, int(self.cfg["max_decompressed_bytes"]))
         try:
-            doc = json.loads(plain.decode("utf-8"))
+            def _reject_nonfinite(tok: str) -> Any:
+                raise ValueError(f"Non-standard JSON constant: {tok}")
+            doc = json.loads(plain.decode("utf-8"), parse_constant=_reject_nonfinite)
         except Exception as exc:
             raise ValueError(f"Invalid UTF-8 JSON: {exc}") from exc
 
@@ -488,6 +490,14 @@ def make_handler(store: ReplayStore, cfg: Dict[str, Any]):
 
     class ReplayHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 30.0
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.request.settimeout(30.0)
+            except OSError:
+                pass
 
         def log_message(self, fmt: str, *args: Any) -> None:
             LOG.debug("%s - " + fmt, self.address_string(), *args)
@@ -679,7 +689,7 @@ def _set_console_title(title: str) -> None:
 def _pause_if_interactive_frozen() -> None:
     if getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
         try:
-            input("\nPress Enter to exit...")
+            input("\n按回车键关闭窗口 (Press Enter to exit)...")
         except EOFError:
             pass
 

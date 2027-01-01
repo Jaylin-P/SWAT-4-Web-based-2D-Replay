@@ -132,15 +132,15 @@ ScanConfig LoadScanConfig(bool forceReload) {
     cfg.autoScanDelaySec = ReadIniFloat(iniPath.c_str(), sec, L"AutoScanDelaySec", 1.8f, 0.3f, 20.0f);
 
     cfg.gridStep = ReadIniFloat(iniPath.c_str(), sec, L"GridStep", 12.0f, 4.0f, 48.0f);
-    cfg.maxStepUp = ReadIniFloat(iniPath.c_str(), sec, L"MaxStepUp", 24.0f, 12.0f, 80.0f);
+    cfg.maxStepUp = ReadIniFloat(iniPath.c_str(), sec, L"MaxStepUp", 28.0f, 12.0f, 80.0f);
     cfg.maxDropDown = ReadIniFloat(iniPath.c_str(), sec, L"MaxDropDown", 44.0f, 16.0f, 120.0f);
     cfg.lowRayHeight = ReadIniFloat(iniPath.c_str(), sec, L"LowRayHeight", 26.0f, 8.0f, 60.0f);
     cfg.crouchEyeHeight = ReadIniFloat(iniPath.c_str(), sec, L"CrouchEyeHeight", 80.0f, 48.0f, 120.0f);
     cfg.standEyeHeight = ReadIniFloat(iniPath.c_str(), sec, L"StandEyeHeight", 112.0f, 72.0f, 150.0f);
-    cfg.headroomHeight = ReadIniFloat(iniPath.c_str(), sec, L"HeadroomHeight", 88.0f, 64.0f, 136.0f);
+    cfg.headroomHeight = ReadIniFloat(iniPath.c_str(), sec, L"HeadroomHeight", 84.0f, 64.0f, 136.0f);
     cfg.wallLookAhead = ReadIniFloat(iniPath.c_str(), sec, L"WallLookAhead", 200.0f, 24.0f, 400.0f);
     cfg.floorLayerBin = ReadIniFloat(iniPath.c_str(), sec, L"FloorLayerBin", 72.0f, 36.0f, 180.0f);
-    cfg.boundPadding = ReadIniFloat(iniPath.c_str(), sec, L"BoundPadding", 260.0f, 96.0f, 4096.0f);
+    cfg.boundPadding = ReadIniFloat(iniPath.c_str(), sec, L"BoundPadding", 384.0f, 96.0f, 4096.0f);
     cfg.maxCells = ReadIniInt(iniPath.c_str(), sec, L"MaxCells", 10000000, 10000, 10000000);
 
     cfg.showHudHint = ReadIniBool(iniPath.c_str(), sec, L"ShowHudHint", true);

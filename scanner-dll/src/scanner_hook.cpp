@@ -1,5 +1,6 @@
 #include "scanner_hook.h"
 #include "config.h"
+#include "mover_geom.h"
 #include "win_lock.h"
 
 #include <windows.h>
@@ -80,11 +81,18 @@ using FnFNameCtor = void (__attribute__((thiscall)) *)(FName* self, const wchar_
 using FnFStringCtorW = void (__attribute__((thiscall)) *)(FString* self, const wchar_t* src);
 using FnFStringDtor = void (__attribute__((thiscall)) *)(FString* self);
 using FnStaticClass = UClass* (*)();
+using FnFNameSafeString = const wchar_t* (*)(int32_t nameIndex);
+using FnFNameGetMaxNames = int32_t (*)();
+using FnPrimitiveGetRenderBBox = swat4mover::FBox* (__attribute__((thiscall)) *)(void* prim, swat4mover::FBox* outBox, const AActor* owner);
 using FnPlayerTick = void (__attribute__((thiscall)) *)(APlayerController* self, float deltaTime);
 using FnSingleLineCheck = int32_t (__attribute__((thiscall)) *)(
     ULevel* level, FCheckResult* hit, AActor* sourceActor,
     const FVector* end, const FVector* start, uint32_t traceFlags, FVector extent);
 using FnStaticMeshCheckNode = int32_t (__attribute__((thiscall)) *)(void* checkObj, uint32_t nodeIdx);
+
+constexpr int kSmGuardSlotCount = 3;
+constexpr int32_t kMaxSmDepth = 256;
+constexpr int32_t kMaxSmVisits = 8192;
 
 // Verified UE2 reflection struct offsets (SWAT4 1.1 / SWAT4X / SEF / FR / FRTE)
 constexpr int32_t kOff_UObject_Outer = 0x18;
@@ -122,9 +130,41 @@ struct ResolvedOffsets {
     uint32_t actorHiddenMask = 0;
     int32_t actorColRadius = -1;
     int32_t actorColHeight = -1;
+    int32_t actorRegion = -1;
+    int32_t actorDrawType = -1;
+    int32_t actorStaticMesh = -1;
+    int32_t actorBrush = -1;
+    int32_t actorDrawScale = -1;
+    int32_t actorDrawScale3D = -1;
+    int32_t actorPrePivot = -1;
+    int32_t actorPhysics = -1;
+    int32_t actorRotRate = -1;
+    int32_t actorTag = -1;
+    int32_t actorCollideOff = -1;
+    uint32_t actorCollideMask = 0;
+    int32_t actorBlockActorsOff = -1;
+    uint32_t actorBlockActorsMask = 0;
+    int32_t actorBlockPlayersOff = -1;
+    uint32_t actorBlockPlayersMask = 0;
     int32_t levelNavList = -1;
     int32_t levelTitle = -1;
     int32_t navNext = -1;
+};
+
+struct MoverClassOffsets {
+    bool resolved = false;
+    int32_t basePos = -1;
+    int32_t baseRot = -1;
+    int32_t keyPos = -1;
+    int32_t keyRot = -1;
+    int32_t numKeys = -1;
+    int32_t keyNum = -1;
+    int32_t moveTime = -1;
+    int32_t stayOpenTime = -1;
+    int32_t dmgTrigOff = -1;
+    uint32_t dmgTrigMask = 0;
+    int32_t trigOnceOff = -1;
+    uint32_t trigOnceMask = 0;
 };
 
 struct DetourPatch {
@@ -155,19 +195,26 @@ static FnFStringCtorW g_fnFStringCtorW = nullptr;
 static FnFStringDtor g_fnFStringDtor = nullptr;
 static FnStaticClass g_fnUPropertyStaticClass = nullptr;
 static FnStaticClass g_fnUBoolPropertyStaticClass = nullptr;
+static FnStaticClass g_fnMoverStaticClass = nullptr;
+static FnFNameSafeString g_fnFNameSafeString = nullptr;
+static FnFNameGetMaxNames g_fnFNameGetMaxNames = nullptr;
+static FnPrimitiveGetRenderBBox g_fnSmGetRenderBBox = nullptr;
+static FnPrimitiveGetRenderBBox g_fnModelGetRenderBBox = nullptr;
 static FnSingleLineCheck g_fnSingleLineCheck = nullptr;
 
 static DetourPatch g_patchPlayerTick;
 static FnPlayerTick g_origPlayerTick = nullptr;
-static DetourPatch g_patchSmCheckNode;
-static FnStaticMeshCheckNode g_origSmCheckNode = nullptr;
+static DetourPatch g_patchSmCheckNodes[kSmGuardSlotCount];
+static FnStaticMeshCheckNode g_origSmCheckNodes[kSmGuardSlotCount] = {};
 static int32_t g_smCollisionNodesOff = -1;
-static bool g_inMapScan = false;
-static int32_t g_smCheckDepth = 0;
-static int32_t g_smCheckVisits = 0;
-static uint64_t g_smCycleGuardsHit = 0;
+static DWORD g_gameThreadId = 0;
+static int32_t g_smCheckDepth[kSmGuardSlotCount] = {};
+static int32_t g_smCheckVisits[kSmGuardSlotCount] = {};
+static std::atomic<uint64_t> g_smCycleGuardsHit{0};
+static std::atomic<uint64_t> g_smCycleGuardsHitBySlot[kSmGuardSlotCount] = {};
 
 static ResolvedOffsets g_off;
+static MoverClassOffsets g_moverOff;
 static APlayerController* g_localPC = nullptr;
 static ULevel* g_lastXLevel = nullptr;
 static uint64_t g_levelEnteredMs = 0;
@@ -238,6 +285,18 @@ static inline void* ReadPtr(const void* base, int32_t offset) noexcept {
 static inline int32_t ReadInt32(const void* base, int32_t offset) noexcept {
     int32_t v = 0;
     if (!IsValidPtr(base) || offset < 0) return 0;
+    std::memcpy(&v, static_cast<const uint8_t*>(base) + offset, sizeof(v));
+    return v;
+}
+
+static inline uint8_t ReadByte(const void* base, int32_t offset) noexcept {
+    if (!IsValidPtr(base) || offset < 0) return 0;
+    return *(static_cast<const uint8_t*>(base) + offset);
+}
+
+static inline float ReadFloat(const void* base, int32_t offset) noexcept {
+    float v = 0.0f;
+    if (!IsValidPtr(base) || offset < 0) return 0.0f;
     std::memcpy(&v, static_cast<const uint8_t*>(base) + offset, sizeof(v));
     return v;
 }
@@ -401,7 +460,8 @@ static bool InstallDetour(DetourPatch& patch, uint8_t* target, size_t stealLen, 
 }
 
 // Chained detour over an existing external 5-byte relative JMP (0xE9 rel32),
-// e.g. placed by ddraw.dll (Swat4Smooth). Preserves upstream hook & trampoline 100%.
+// e.g. placed by ddraw.dll (Swat4Smooth) or msimg32.dll. Publishes outPrevTarget BEFORE
+// atomically patching the rel32 displacement so concurrent callers never observe null.
 static bool InstallChainedJmpDetour(DetourPatch& patch, uint8_t* target, void* detourFn, void*& outPrevTarget) {
     if (!target || !detourFn || target[0] != 0xE9) return false;
 
@@ -411,14 +471,16 @@ static bool InstallChainedJmpDetour(DetourPatch& patch, uint8_t* target, void* d
     if (!IsValidPtr(prevTarget)) return false;
 
     std::memcpy(patch.savedBytes, target, 5);
+    outPrevTarget = prevTarget;
+    std::atomic_thread_fence(std::memory_order_release);
 
     DWORD oldProt = 0;
     if (!VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        outPrevTarget = nullptr;
         return false;
     }
-    target[0] = 0xE9;
-    int32_t newRel = static_cast<int32_t>(static_cast<uint8_t*>(detourFn) - (target + 5));
-    std::memcpy(target + 1, &newRel, sizeof(newRel));
+    const LONG newRel = static_cast<LONG>(static_cast<uint8_t*>(detourFn) - (target + 5));
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(target + 1), newRel);
     DWORD dummy = 0;
     VirtualProtect(target, 5, oldProt, &dummy);
     FlushInstructionCache(GetCurrentProcess(), target, 5);
@@ -428,7 +490,6 @@ static bool InstallChainedJmpDetour(DetourPatch& patch, uint8_t* target, void* d
     patch.patchLen = 5;
     patch.chained = true;
     patch.active = true;
-    outPrevTarget = prevTarget;
     return true;
 }
 
@@ -552,6 +613,57 @@ static std::string ReadFStringProp(const void* obj, int32_t off) {
     return WideToUtf8(fs.Data);
 }
 
+static std::string ReadFNameProp(const void* obj, int32_t off) {
+    if (!IsValidPtr(obj) || off < 0 || !g_fnFNameSafeString) return std::string();
+    const int32_t idx = ReadInt32(obj, off);
+    if (idx <= 0) return std::string();
+    if (g_fnFNameGetMaxNames) {
+        const int32_t maxN = g_fnFNameGetMaxNames();
+        if (maxN <= 0 || idx >= maxN) return std::string();
+    } else if (idx > 500000) {
+        return std::string();
+    }
+    const wchar_t* w = g_fnFNameSafeString(idx);
+    if (!IsValidPtr(w) || !w[0]) return std::string();
+    std::string s = WideToUtf8(w);
+    if (s == "None" || s == "none") return std::string();
+    return s;
+}
+
+static void EnsureMoverOffsetsResolved(UClass* moverCls) {
+    if (g_moverOff.resolved || !IsValidPtr(moverCls)) return;
+    MoverClassOffsets m{};
+    FindPropertyInClass(moverCls, L"BasePos", m.basePos);
+    FindPropertyInClass(moverCls, L"BaseRot", m.baseRot);
+    FindPropertyInClass(moverCls, L"KeyPos", m.keyPos);
+    FindPropertyInClass(moverCls, L"KeyRot", m.keyRot);
+    FindPropertyInClass(moverCls, L"NumKeys", m.numKeys);
+    FindPropertyInClass(moverCls, L"KeyNum", m.keyNum);
+    FindPropertyInClass(moverCls, L"MoveTime", m.moveTime);
+    FindPropertyInClass(moverCls, L"StayOpenTime", m.stayOpenTime);
+    FindPropertyInClass(moverCls, L"bDamageTriggered", m.dmgTrigOff, &m.dmgTrigMask);
+    FindPropertyInClass(moverCls, L"bTriggerOnceOnly", m.trigOnceOff, &m.trigOnceMask);
+    m.resolved = true;
+    g_moverOff = m;
+    ScanLog("Resolved Mover offsets: BasePos=0x%X BaseRot=0x%X KeyPos=0x%X KeyRot=0x%X NumKeys=0x%X KeyNum=0x%X",
+            m.basePos, m.baseRot, m.keyPos, m.keyRot, m.numKeys, m.keyNum);
+}
+
+static bool IsActorInSkyZone(AActor* a) noexcept {
+    if (!IsValidPtr(a) || g_off.actorRegion < 0 || !g_fnGetClass) return false;
+    void* zone = ReadPtr(a, g_off.actorRegion);
+    if (!IsValidPtr(zone)) return false;
+    UClass* zcls = g_fnGetClass(reinterpret_cast<const UObject*>(zone));
+    return IsValidPtr(zcls) && ClassInheritsNameI(zcls, L"SkyZoneInfo");
+}
+
+static bool IsActorEmbeddedInSolidBsp(AActor* a) noexcept {
+    if (!IsValidPtr(a) || g_off.actorRegion < 0) return false;
+    const int32_t iLeaf = ReadInt32(a, g_off.actorRegion + 4);
+    const uint8_t zoneNum = ReadByte(a, g_off.actorRegion + 8);
+    return (iLeaf < 0 && zoneNum == 0);
+}
+
 static void EnsureOffsetsResolved(APlayerController* pc) {
     if (g_off.valid || !IsValidPtr(pc) || !g_fnGetClass) return;
     UClass* pcCls = g_fnGetClass(reinterpret_cast<const UObject*>(pc));
@@ -567,6 +679,19 @@ static void EnsureOffsetsResolved(APlayerController* pc) {
     FindPropertyInClass(pcCls, L"bHidden", r.actorHiddenOff, &r.actorHiddenMask);
     FindPropertyInClass(pcCls, L"CollisionRadius", r.actorColRadius);
     FindPropertyInClass(pcCls, L"CollisionHeight", r.actorColHeight);
+    FindPropertyInClass(pcCls, L"Region", r.actorRegion);
+    FindPropertyInClass(pcCls, L"DrawType", r.actorDrawType);
+    FindPropertyInClass(pcCls, L"StaticMesh", r.actorStaticMesh);
+    FindPropertyInClass(pcCls, L"Brush", r.actorBrush);
+    FindPropertyInClass(pcCls, L"DrawScale", r.actorDrawScale);
+    FindPropertyInClass(pcCls, L"DrawScale3D", r.actorDrawScale3D);
+    FindPropertyInClass(pcCls, L"PrePivot", r.actorPrePivot);
+    FindPropertyInClass(pcCls, L"Physics", r.actorPhysics);
+    FindPropertyInClass(pcCls, L"RotationRate", r.actorRotRate);
+    FindPropertyInClass(pcCls, L"Tag", r.actorTag);
+    FindPropertyInClass(pcCls, L"bCollideActors", r.actorCollideOff, &r.actorCollideMask);
+    FindPropertyInClass(pcCls, L"bBlockActors", r.actorBlockActorsOff, &r.actorBlockActorsMask);
+    FindPropertyInClass(pcCls, L"bBlockPlayers", r.actorBlockPlayersOff, &r.actorBlockPlayersMask);
 
     AActor* levelInfo = (r.actorLevel >= 0) ? static_cast<AActor*>(ReadPtr(pc, r.actorLevel)) : nullptr;
     if (IsValidPtr(levelInfo)) {
@@ -878,6 +1003,25 @@ struct PoiRecord {
     std::string label;
 };
 
+struct MoverRecord {
+    std::string id;
+    std::string name;
+    std::string tag;
+    std::string clsName;
+    swat4mover::MoverKind kind = swat4mover::MoverKind::None;
+    int32_t pairGroup = 0;
+    uint8_t keyNum = 0;
+    uint8_t numKeys = 2;
+    float moveTime = 1.0f;
+    float stayOpenTime = 4.0f;
+    bool triggerOnce = false;
+    float moveDx = 0.0f;
+    float moveDy = 0.0f;
+    float moveDz = 0.0f;
+    swat4mover::Obb2D liveObb{};
+    std::vector<swat4mover::Obb2D> keyObbs;
+};
+
 struct CellRecord {
     int16_t gx = 0;         // Covers ±393,204 UU at step=12 (UE2 world is ±32,768 UU)
     int16_t gy = 0;
@@ -1047,18 +1191,36 @@ struct WallHitRecord {
     uint8_t kind = 0; // 0 = full wall, 1 = low cover
 };
 
-static int32_t __attribute__((thiscall)) Hooked_StaticMeshCheckNode(void* checkObj, uint32_t nodeIdx) {
-    if (!g_inMapScan) {
-        return g_origSmCheckNode(checkObj, nodeIdx);
+static const char* SmGuardSlotName(int slot) noexcept {
+    switch (slot) {
+        case 0: return "LineCheckZero";
+        case 1: return "LineCheckExtent";
+        case 2: return "PointCheck";
+        default: return "Unknown";
     }
-    // Guard against corrupted cyclic StaticMesh collision BSP trees in fan-made maps
-    // (UE2 stores FStaticMeshCollisionNode child indices as uint16_t; >65535 nodes wrap around
-    // into a directed cycle and overflow the 2MB thread stack in ~6887 recursive frames!)
-    constexpr int32_t kMaxSmDepth = 96;
-    constexpr int32_t kMaxSmVisits = 1024;
-    if (g_smCheckDepth >= kMaxSmDepth || g_smCheckVisits >= kMaxSmVisits) {
-        ++g_smCycleGuardsHit;
-        return 0; // Base-case "no hit on this branch"
+}
+
+template <int Slot>
+static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNodeT(void* checkObj, uint32_t nodeIdx) {
+    if (g_gameThreadId != 0 && GetCurrentThreadId() != g_gameThreadId) {
+        return g_origSmCheckNodes[Slot](checkObj, nodeIdx);
+    }
+    int32_t& depth = g_smCheckDepth[Slot];
+    int32_t& visits = g_smCheckVisits[Slot];
+    if (depth <= 0) {
+        depth = 0;
+        visits = 0;
+    }
+    // Guard against corrupted cyclic StaticMesh collision BSP trees in custom maps
+    // across all 3 Engine.dll recursion entries (Zero-Extent LineCheck, Non-Zero-Extent LineCheck, PointCheck).
+    if (depth >= kMaxSmDepth || visits >= kMaxSmVisits) {
+        const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
+        g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+        if (slotHits == 1) {
+            ScanLog("SmCycleGuard[%s] intercepted cyclic StaticMesh collision tree (depth=%d visits=%d)!",
+                    SmGuardSlotName(Slot), depth, visits);
+        }
+        return 0;
     }
     const uint16_t n16 = static_cast<uint16_t>(nodeIdx & 0xFFFFu);
     if (n16 != 0xFFFFu && g_smCollisionNodesOff > 0 && IsValidPtr(checkObj)) {
@@ -1067,70 +1229,193 @@ static int32_t __attribute__((thiscall)) Hooked_StaticMeshCheckNode(void* checkO
             void* data = ReadPtr(mesh, g_smCollisionNodesOff);
             const int32_t num = ReadInt32(mesh, g_smCollisionNodesOff + 4);
             if (!IsValidPtr(data) || num <= 0 || static_cast<int32_t>(n16) >= num) {
-                ++g_smCycleGuardsHit;
+                const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
+                g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+                if (slotHits == 1) {
+                    ScanLog("SmCycleGuard[%s] intercepted out-of-bounds StaticMesh node index (node=%u num=%d)!",
+                            SmGuardSlotName(Slot), static_cast<unsigned>(n16), num);
+                }
                 return 0;
             }
         }
     }
-    ++g_smCheckDepth;
-    ++g_smCheckVisits;
-    const int32_t res = g_origSmCheckNode(checkObj, nodeIdx);
-    --g_smCheckDepth;
+    ++depth;
+    ++visits;
+    const int32_t res = g_origSmCheckNodes[Slot](checkObj, nodeIdx);
+    if (depth > 0) --depth;
     return res;
 }
 
-static void InstallStaticMeshCycleGuard(HMODULE hEngine) {
-    if (!hEngine || g_patchSmCheckNode.active) return;
-    void* procSmLC = reinterpret_cast<void*>(
-        GetProcAddress(hEngine, "?LineCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@22KK@Z"));
-    if (!procSmLC) return;
-    uint8_t* realSmLC = ResolveLocalJumpThunk(hEngine, procSmLC);
-    if (!realSmLC || !IsAddressInModule(hEngine, realSmLC)) return;
+static bool ValidateStaticMeshCheckNodeThunkScan(HMODULE hEngine, uint8_t* calleeThunk, int32_t& outNodesOff) noexcept {
+    if (!calleeThunk || !IsAddressInModule(hEngine, calleeThunk) || calleeThunk[0] != 0xE9) return false;
+    uint8_t* realFn = ResolveLocalJumpThunk(hEngine, calleeThunk);
+    if (!realFn || !IsAddressInModule(hEngine, realFn)) return false;
 
-    // Locate `push 0; mov ecx, eax; call CheckNodeThunk` (6A 00 8B C8 E8 rel32) inside UStaticMesh::LineCheck.
-    // Chain onto the 5-byte 0xE9 ILT thunk when present so winmm.dll & msimg32.dll coexist cleanly!
-    uint8_t* checkNodeThunk = nullptr;
-    for (size_t i = 0; i + 9 <= 0x260; ++i) {
-        if (realSmLC[i] == 0x6A && realSmLC[i + 1] == 0x00 &&
-            realSmLC[i + 2] == 0x8B && realSmLC[i + 3] == 0xC8 &&
-            realSmLC[i + 4] == 0xE8) {
-            int32_t rel = 0;
-            std::memcpy(&rel, realSmLC + i + 5, sizeof(rel));
-            uint8_t* callee = realSmLC + i + 9 + rel;
-            if (IsAddressInModule(hEngine, callee)) {
-                checkNodeThunk = callee;
+    // Bidirectional coexistence with msimg32.dll (Swat4ReplayRec): if calleeThunk already chains outside Engine.dll, accept.
+    if (realFn == calleeThunk) {
+        int32_t rel = 0;
+        std::memcpy(&rel, calleeThunk + 1, sizeof(rel));
+        uint8_t* extTarget = calleeThunk + 5 + rel;
+        if (IsValidPtr(extTarget) && !IsAddressInModule(hEngine, extTarget)) {
+            outNodesOff = -1;
+            return true;
+        }
+        return false;
+    }
+
+    // Invariant 1: 16-bit INDEX_NONE (0xFFFF) check near function prologue
+    bool hasIdxNoneCheck = false;
+    for (size_t i = 0; i + 5 <= 64 && IsAddressInModule(hEngine, realFn + i + 4); ++i) {
+        if (realFn[i] == 0x66 && realFn[i + 1] == 0x81 &&
+            realFn[i + 2] >= 0xF8 && realFn[i + 2] <= 0xFF &&
+            realFn[i + 3] == 0xFF && realFn[i + 4] == 0xFF) {
+            hasIdxNoneCheck = true;
+            break;
+        }
+    }
+    if (!hasIdxNoneCheck) return false;
+
+    // Invariant 2: CollisionNodes TArray offset (0x11C on Vanilla 1.1 & TSS)
+    int32_t nodesOff = -1;
+    for (size_t i = 0; i + 9 <= 128 && IsAddressInModule(hEngine, realFn + i + 8); ++i) {
+        if (realFn[i] == 0x8B && realFn[i + 1] == 0x46 && realFn[i + 2] == 0x08 &&
+            realFn[i + 3] == 0x8B && realFn[i + 4] == 0x90) {
+            int32_t disp = 0;
+            std::memcpy(&disp, realFn + i + 5, sizeof(disp));
+            if (disp >= 0x40 && disp <= 0x400) {
+                nodesOff = disp;
                 break;
             }
         }
     }
-    if (!checkNodeThunk) return;
-
-    // Discover UStaticMesh::CollisionNodes TArray offset if CheckNode body is reachable in Engine.dll
-    g_smCollisionNodesOff = 0x11C; // Verified across Vanilla 1.1 & TSS Engine.dll
-    uint8_t* realCheckNode = ResolveLocalJumpThunk(hEngine, checkNodeThunk);
-    if (realCheckNode && IsAddressInModule(hEngine, realCheckNode) && realCheckNode[0] != 0xE9) {
-        for (size_t i = 0; i + 6 <= 128; ++i) {
-            if (realCheckNode[i] == 0x8B && realCheckNode[i + 1] == 0x90) {
+    if (nodesOff < 0) {
+        for (size_t i = 0; i + 6 <= 128 && IsAddressInModule(hEngine, realFn + i + 5); ++i) {
+            if (realFn[i] == 0x8B && realFn[i + 1] == 0x90) {
                 int32_t disp = 0;
-                std::memcpy(&disp, realCheckNode + i + 2, sizeof(disp));
+                std::memcpy(&disp, realFn + i + 2, sizeof(disp));
                 if (disp >= 0x40 && disp <= 0x400) {
-                    g_smCollisionNodesOff = disp;
+                    nodesOff = disp;
                     break;
                 }
             }
         }
     }
+    if (nodesOff < 0) return false;
 
-    if (checkNodeThunk[0] == 0xE9) {
-        void* prevTarget = nullptr;
-        if (InstallChainedJmpDetour(g_patchSmCheckNode, checkNodeThunk,
-                                    reinterpret_cast<void*>(&Hooked_StaticMeshCheckNode), prevTarget)) {
-            g_origSmCheckNode = reinterpret_cast<FnStaticMeshCheckNode>(prevTarget);
+    // Invariant 3: Self-recursive call back to calleeThunk (or realFn)
+    bool hasSelfCall = false;
+    for (size_t i = 0; i + 5 <= 0x580 && IsAddressInModule(hEngine, realFn + i + 4); ++i) {
+        if (i > 16 && realFn[i] == 0xCC && realFn[i + 1] == 0xCC && realFn[i + 2] == 0xCC) break;
+        if (realFn[i] == 0xE8) {
+            int32_t rel = 0;
+            std::memcpy(&rel, realFn + i + 1, sizeof(rel));
+            uint8_t* tgt = realFn + i + 5 + rel;
+            if (tgt == calleeThunk || tgt == realFn) {
+                hasSelfCall = true;
+                break;
+            }
         }
-    } else if (checkNodeThunk[0] == 0x6A && checkNodeThunk[1] == 0xFF && checkNodeThunk[2] == 0x68) {
-        if (InstallDetour(g_patchSmCheckNode, checkNodeThunk, 7, reinterpret_cast<void*>(&Hooked_StaticMeshCheckNode))) {
-            g_origSmCheckNode = reinterpret_cast<FnStaticMeshCheckNode>(g_patchSmCheckNode.trampoline);
+    }
+    if (!hasSelfCall) return false;
+
+    outNodesOff = nodesOff;
+    return true;
+}
+
+static uint8_t* FindStaticMeshCheckNodeThunkInFnScan(HMODULE hEngine, uint8_t* realCaller, size_t maxScan,
+                                                     bool expectEhStateStore,
+                                                     uint8_t* const* alreadyFound, int alreadyCount,
+                                                     int32_t& outNodesOff) noexcept {
+    if (!realCaller || !IsAddressInModule(hEngine, realCaller)) return nullptr;
+    const size_t patLen = expectEhStateStore ? 13u : 9u;
+    for (size_t i = 0; i + patLen <= maxScan && IsAddressInModule(hEngine, realCaller + i + patLen - 1); ++i) {
+        if (i > 16 && realCaller[i] == 0xCC && realCaller[i + 1] == 0xCC && realCaller[i + 2] == 0xCC) break;
+        if (realCaller[i] != 0x6A || realCaller[i + 1] != 0x00 ||
+            realCaller[i + 2] != 0x8B || realCaller[i + 3] != 0xC8) {
+            continue;
         }
+        size_t callOff = 0;
+        if (!expectEhStateStore) {
+            if (realCaller[i + 4] != 0xE8) continue;
+            callOff = i + 4;
+        } else {
+            if (realCaller[i + 4] != 0xC6 || realCaller[i + 5] != 0x45 || realCaller[i + 6] != 0xFC ||
+                realCaller[i + 8] != 0xE8) {
+                continue;
+            }
+            callOff = i + 8;
+        }
+        int32_t rel = 0;
+        std::memcpy(&rel, realCaller + callOff + 1, sizeof(rel));
+        uint8_t* callee = realCaller + callOff + 5 + rel;
+        bool dup = false;
+        for (int k = 0; k < alreadyCount; ++k) {
+            if (alreadyFound[k] == callee) { dup = true; break; }
+        }
+        if (dup) continue;
+        int32_t nodesOff = -1;
+        if (ValidateStaticMeshCheckNodeThunkScan(hEngine, callee, nodesOff)) {
+            outNodesOff = nodesOff;
+            return callee;
+        }
+    }
+    return nullptr;
+}
+
+static void InstallStaticMeshCycleGuard(HMODULE hEngine) {
+    if (!hEngine) return;
+    if (g_patchSmCheckNodes[0].active || g_patchSmCheckNodes[1].active || g_patchSmCheckNodes[2].active) return;
+
+    uint8_t* thunks[kSmGuardSlotCount] = {};
+    int foundCount = 0;
+    uint8_t* foundList[kSmGuardSlotCount] = {};
+    int32_t discoveredOff = -1;
+
+    auto registerCandidate = [&](int slot, uint8_t* thunk, int32_t nodesOff) {
+        if (!thunk) return;
+        thunks[slot] = thunk;
+        foundList[foundCount++] = thunk;
+        if (discoveredOff < 0 && nodesOff > 0) discoveredOff = nodesOff;
+    };
+
+    if (void* procSmLC = reinterpret_cast<void*>(
+            GetProcAddress(hEngine, "?LineCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@22KK@Z"))) {
+        uint8_t* realSmLC = ResolveLocalJumpThunk(hEngine, procSmLC);
+        if (realSmLC && IsAddressInModule(hEngine, realSmLC)) {
+            int32_t off0 = -1;
+            uint8_t* t0 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmLC, 0x400, false, foundList, foundCount, off0);
+            if (!t0) t0 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmLC, 0x400, true, foundList, foundCount, off0);
+            registerCandidate(0, t0, off0);
+
+            int32_t off1 = -1;
+            uint8_t* t1 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmLC, 0x400, true, foundList, foundCount, off1);
+            if (!t1) t1 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmLC, 0x400, false, foundList, foundCount, off1);
+            registerCandidate(1, t1, off1);
+        }
+    }
+
+    if (void* procSmPC = reinterpret_cast<void*>(
+            GetProcAddress(hEngine, "?PointCheck@UStaticMesh@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@2K@Z"))) {
+        uint8_t* realSmPC = ResolveLocalJumpThunk(hEngine, procSmPC);
+        if (realSmPC && IsAddressInModule(hEngine, realSmPC)) {
+            int32_t off2 = -1;
+            uint8_t* t2 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmPC, 0x200, true, foundList, foundCount, off2);
+            if (!t2) t2 = FindStaticMeshCheckNodeThunkInFnScan(hEngine, realSmPC, 0x200, false, foundList, foundCount, off2);
+            registerCandidate(2, t2, off2);
+        }
+    }
+
+    g_smCollisionNodesOff = (discoveredOff > 0) ? discoveredOff : 0x11C;
+
+    void* const detours[kSmGuardSlotCount] = {
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<0>),
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<1>),
+        reinterpret_cast<void*>(&DetourStaticMeshCheckNodeT<2>),
+    };
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        if (!thunks[i]) continue;
+        void*& origSlot = reinterpret_cast<void*&>(g_origSmCheckNodes[i]);
+        InstallChainedJmpDetour(g_patchSmCheckNodes[i], thunks[i], detours[i], origSlot);
     }
 }
 
@@ -1139,8 +1424,6 @@ static bool LineTraceStatic(ULevel* xLevel, AActor* ignoreActor,
                             FCheckResult& outHit) noexcept {
     outHit = {};
     outHit.Time = 1.0f;
-    g_smCheckDepth = 0;
-    g_smCheckVisits = 0;
     const FVector zeroExtent{0.0f, 0.0f, 0.0f};
     const int32_t isClear = g_fnSingleLineCheck(
         xLevel, &outHit, ignoreActor, &end, &start, kTraceFlagsStaticWorld, zeroExtent);
@@ -1153,8 +1436,6 @@ static bool LineTraceWalkable(ULevel* xLevel, AActor* ignoreActor,
                               uint32_t traceFlags = kTraceFlagsStaticWorld) noexcept {
     outHit = {};
     outHit.Time = 1.0f;
-    g_smCheckDepth = 0;
-    g_smCheckVisits = 0;
     const int32_t isClear = g_fnSingleLineCheck(
         xLevel, &outHit, ignoreActor, &end, &start, traceFlags, kWalkTraceExtent);
     return (isClear == 0 && outHit.Time < 1.0f);
@@ -1162,7 +1443,7 @@ static bool LineTraceWalkable(ULevel* xLevel, AActor* ignoreActor,
 
 static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
                         float x, float y, float startZ, float minZ,
-                        float& outFloorZ) noexcept {
+                        float& outFloorZ, bool checkBlockingVolumes = true) noexcept {
     const FVector start{x, y, startZ};
     const FVector end{x, y, minZ};
     FCheckResult hit0{};
@@ -1187,17 +1468,22 @@ static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
         z1 = hit1.Location.Z - kWalkTraceExtent.Z;
     }
 
-    // Fallback for custom maps using BlockingVolumePawnsOnly (bWorldGeometry=false) as stair ramps:
-    // strictly require the hit actor to inherit BlockingVolume (never TriggerVolume/PhysicsVolume/DoorBufferVolume).
-    if (!has1) {
+    // ALWAYS test BlockingVolumePawnsOnly (bWorldGeometry=false) even when `has1` already hit a lower ground floor!
+    // Otherwise fire-escape stairs / upper catwalks built with BlockingVolumePawnsOnly over a ground floor get shadowed.
+    // Strictly require the hit actor to inherit BlockingVolume (never TriggerVolume/PhysicsVolume/DoorBufferVolume).
+    // Fast-skip when the current level's Actor array contains zero BlockingVolumes (~337/543 maps -> 33% fewer traces!).
+    if (checkBlockingVolumes) {
         FCheckResult hitV{};
         if (LineTraceWalkable(xLevel, ignoreActor, wStart, wEnd, hitV, kTraceFlagsBlockingVolumes) &&
             hitV.Time > 0.0005f && hitV.Normal.Z >= 0.50f && std::isfinite(hitV.Location.Z) &&
             IsValidPtr(hitV.Actor) && g_fnGetClass) {
             UClass* acls = g_fnGetClass(reinterpret_cast<const UObject*>(hitV.Actor));
             if (IsValidPtr(acls) && ClassInheritsNameI(acls, L"BlockingVolume")) {
-                has1 = true;
-                z1 = hitV.Location.Z - kWalkTraceExtent.Z;
+                const float zV = hitV.Location.Z - kWalkTraceExtent.Z;
+                if (!has1 || zV > z1 + 2.0f) {
+                    has1 = true;
+                    z1 = zV;
+                }
             }
         }
     }
@@ -1237,10 +1523,160 @@ struct ScanSummary {
     size_t maxCells = 0;
     size_t wallHitCount = 0;
     size_t doorCount = 0;
+    size_t moverCount = 0;
     size_t seedCount = 0;
     uint32_t elapsedMs = 0;
     std::string error;
 };
+
+static bool ExtractMoverRecord(AActor* a, UClass* cls, MoverRecord& outRec, std::vector<FVector>& outApproachSeeds) {
+    EnsureMoverOffsetsResolved(cls);
+    if (g_moverOff.basePos < 0 || g_moverOff.keyPos < 0) return false;
+
+    const uint8_t drawType = (g_off.actorDrawType >= 0) ? ReadByte(a, g_off.actorDrawType) : 8u;
+    swat4mover::FBox localBox{};
+    bool gotBox = false;
+    if (drawType == 8u && g_off.actorStaticMesh >= 0 && g_fnSmGetRenderBBox) {
+        void* sm = ReadPtr(a, g_off.actorStaticMesh);
+        if (IsValidPtr(sm)) {
+            g_fnSmGetRenderBBox(sm, &localBox, nullptr);
+            gotBox = swat4mover::IsValidLocalBox(localBox);
+        }
+    }
+    if (!gotBox && drawType == 3u && g_off.actorBrush >= 0 && g_fnModelGetRenderBBox) {
+        void* br = ReadPtr(a, g_off.actorBrush);
+        if (IsValidPtr(br)) {
+            g_fnModelGetRenderBBox(br, &localBox, nullptr);
+            gotBox = swat4mover::IsValidLocalBox(localBox);
+        }
+    }
+    if (!gotBox && g_off.actorStaticMesh >= 0 && g_fnSmGetRenderBBox) {
+        void* sm = ReadPtr(a, g_off.actorStaticMesh);
+        if (IsValidPtr(sm)) {
+            g_fnSmGetRenderBBox(sm, &localBox, nullptr);
+            gotBox = swat4mover::IsValidLocalBox(localBox);
+        }
+    }
+    if (!gotBox) return false;
+
+    swat4mover::MoverInput in{};
+    in.localBox = localBox;
+    const FVector loc = ReadVec(a, g_off.actorLoc);
+    const FRotator rot = (g_off.actorRot >= 0) ? ReadRot(a, g_off.actorRot) : FRotator{0, 0, 0};
+    const FVector basePos = ReadVec(a, g_moverOff.basePos);
+    const FRotator baseRot = (g_moverOff.baseRot >= 0) ? ReadRot(a, g_moverOff.baseRot) : FRotator{0, 0, 0};
+    in.location = {loc.X, loc.Y, loc.Z};
+    in.rotation = {rot.Pitch, rot.Yaw, rot.Roll};
+    in.basePos = {basePos.X, basePos.Y, basePos.Z};
+    in.baseRot = {baseRot.Pitch, baseRot.Yaw, baseRot.Roll};
+
+    if (g_off.actorRotRate >= 0) {
+        const FRotator rr = ReadRot(a, g_off.actorRotRate);
+        in.rotationRate = {rr.Pitch, rr.Yaw, rr.Roll};
+    }
+    if (g_off.actorDrawScale >= 0) {
+        in.drawScale = ReadFloat(a, g_off.actorDrawScale);
+    }
+    if (g_off.actorDrawScale3D >= 0) {
+        const FVector ds3 = ReadVec(a, g_off.actorDrawScale3D);
+        in.drawScale3D = {ds3.X, ds3.Y, ds3.Z};
+    }
+    if (g_off.actorPrePivot >= 0) {
+        const FVector pp = ReadVec(a, g_off.actorPrePivot);
+        in.prePivot = {pp.X, pp.Y, pp.Z};
+    }
+    if (g_off.actorPhysics >= 0) {
+        in.physics = ReadByte(a, g_off.actorPhysics);
+    }
+    uint8_t numKeys = (g_moverOff.numKeys >= 0) ? ReadByte(a, g_moverOff.numKeys) : 2u;
+    if (numKeys == 0) numKeys = 1;
+    if (numKeys > 24) numKeys = 24;
+    in.numKeys = numKeys;
+    in.keyNum = (g_moverOff.keyNum >= 0) ? ReadByte(a, g_moverOff.keyNum) : 0u;
+    if (in.keyNum >= numKeys) in.keyNum = 0;
+
+    in.bHidden = (g_off.actorHiddenOff >= 0 && g_off.actorHiddenMask != 0)
+        ? ReadBoolProp(a, g_off.actorHiddenOff, g_off.actorHiddenMask) : false;
+    in.bCollideActors = (g_off.actorCollideOff >= 0 && g_off.actorCollideMask != 0)
+        ? ReadBoolProp(a, g_off.actorCollideOff, g_off.actorCollideMask) : true;
+    in.bBlockActors = (g_off.actorBlockActorsOff >= 0 && g_off.actorBlockActorsMask != 0)
+        ? ReadBoolProp(a, g_off.actorBlockActorsOff, g_off.actorBlockActorsMask) : true;
+    in.bBlockPlayers = (g_off.actorBlockPlayersOff >= 0 && g_off.actorBlockPlayersMask != 0)
+        ? ReadBoolProp(a, g_off.actorBlockPlayersOff, g_off.actorBlockPlayersMask) : true;
+    in.bDamageTriggered = (g_moverOff.dmgTrigOff >= 0 && g_moverOff.dmgTrigMask != 0)
+        ? ReadBoolProp(a, g_moverOff.dmgTrigOff, g_moverOff.dmgTrigMask) : false;
+    in.bTriggerOnceOnly = (g_moverOff.trigOnceOff >= 0 && g_moverOff.trigOnceMask != 0)
+        ? ReadBoolProp(a, g_moverOff.trigOnceOff, g_moverOff.trigOnceMask) : false;
+    in.bInSkyZone = IsActorInSkyZone(a);
+
+    if (g_moverOff.moveTime >= 0) {
+        const float mt = ReadFloat(a, g_moverOff.moveTime);
+        if (std::isfinite(mt) && mt >= 0.0f && mt <= 600.0f) in.moveTime = mt;
+    }
+    if (g_moverOff.stayOpenTime >= 0) {
+        const float st = ReadFloat(a, g_moverOff.stayOpenTime);
+        if (std::isfinite(st) && st >= 0.0f && st <= 1e9f) in.stayOpenTime = st;
+    }
+
+    in.keyPos.resize(numKeys);
+    in.keyRot.resize(numKeys);
+    const bool canReadKp = IsReadableRange(static_cast<const uint8_t*>(static_cast<const void*>(a)) + g_moverOff.keyPos,
+                                           static_cast<size_t>(numKeys) * sizeof(FVector));
+    const bool canReadKr = (g_moverOff.keyRot >= 0) &&
+                           IsReadableRange(static_cast<const uint8_t*>(static_cast<const void*>(a)) + g_moverOff.keyRot,
+                                           static_cast<size_t>(numKeys) * sizeof(FRotator));
+    for (uint8_t k = 0; k < numKeys; ++k) {
+        if (canReadKp) {
+            const FVector kp = ReadVec(a, g_moverOff.keyPos + static_cast<int32_t>(k) * 12);
+            in.keyPos[k] = {kp.X, kp.Y, kp.Z};
+        }
+        if (canReadKr) {
+            const FRotator kr = ReadRot(a, g_moverOff.keyRot + static_cast<int32_t>(k) * 12);
+            in.keyRot[k] = {kr.Pitch, kr.Yaw, kr.Roll};
+        }
+    }
+
+    const swat4mover::MoverEvalResult ev = swat4mover::EvaluateMover(in);
+    if (!ev.accepted || ev.keyObbs.empty()) return false;
+
+    const wchar_t* nm = g_fnGetName ? g_fnGetName(reinterpret_cast<const UObject*>(a)) : L"Mover";
+    const wchar_t* cn = g_fnGetName ? g_fnGetName(reinterpret_cast<const UObject*>(cls)) : L"Mover";
+    outRec.name = WideToUtf8(nm ? nm : L"Mover");
+    outRec.clsName = WideToUtf8(cn ? cn : L"Mover");
+    outRec.tag = (g_off.actorTag >= 0) ? ReadFNameProp(a, g_off.actorTag) : std::string();
+    outRec.kind = ev.kind;
+    outRec.keyNum = in.keyNum;
+    outRec.numKeys = numKeys;
+    outRec.moveTime = in.moveTime;
+    outRec.stayOpenTime = in.stayOpenTime;
+    outRec.triggerOnce = in.bTriggerOnceOnly;
+    outRec.liveObb = ev.liveObb;
+    outRec.keyObbs = ev.keyObbs;
+    if (ev.keyObbs.size() >= 2) {
+        outRec.moveDx = ev.keyObbs[1].cx - ev.keyObbs[0].cx;
+        outRec.moveDy = ev.keyObbs[1].cy - ev.keyObbs[0].cy;
+        outRec.moveDz = ev.keyObbs[1].zMin - ev.keyObbs[0].zMin;
+    }
+
+    // Generate approach seeds around closed/open doorway & lift landings so rooms behind Movers are always discovered!
+    auto emitSeedsAroundObb = [&](const swat4mover::Obb2D& obb) {
+        const float rad = obb.yawDeg * (swat4mover::kPi / 180.0f);
+        const float ux = std::cos(rad), uy = std::sin(rad);
+        const float vx = -uy, vy = ux;
+        const float seedZ = obb.zMin + 48.0f;
+        const float offPerp = obb.d * 0.5f + 44.0f;
+        const float offMaj = obb.w * 0.5f + 44.0f;
+        outApproachSeeds.push_back({obb.cx + vx * offPerp, obb.cy + vy * offPerp, seedZ});
+        outApproachSeeds.push_back({obb.cx - vx * offPerp, obb.cy - vy * offPerp, seedZ});
+        outApproachSeeds.push_back({obb.cx + ux * offMaj, obb.cy + uy * offMaj, seedZ});
+        outApproachSeeds.push_back({obb.cx - ux * offMaj, obb.cy - uy * offMaj, seedZ});
+    };
+    emitSeedsAroundObb(ev.keyObbs[0]);
+    if (ev.keyObbs.size() >= 2 && (ev.kind == swat4mover::MoverKind::Elevator || ev.kind == swat4mover::MoverKind::Bridge)) {
+        emitSeedsAroundObb(ev.keyObbs[1]);
+    }
+    return true;
+}
 
 static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     ScanSummary sum{};
@@ -1260,32 +1696,26 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         return sum;
     }
 
-    struct ScanGuardScope {
-        ScanGuardScope() {
-            g_inMapScan = true;
-            g_smCheckDepth = 0;
-            g_smCheckVisits = 0;
-            g_smCycleGuardsHit = 0;
-        }
-        ~ScanGuardScope() {
-            g_inMapScan = false;
-            g_smCheckDepth = 0;
-            g_smCheckVisits = 0;
-        }
-    } scanGuardScope;
+    const uint64_t smHitsBefore = g_smCycleGuardsHit.load(std::memory_order_relaxed);
 
     sum.mapName = ResolveMapPackageName(xLevel, levelInfo);
     const std::string levelTitle = (IsValidPtr(levelInfo) && g_off.levelTitle >= 0)
         ? ReadFStringProp(levelInfo, g_off.levelTitle)
         : std::string();
 
-    // 1. Collect world actors (NavigationPoints, PlayerStarts, Doors, Objectives)
+    // 1. Collect world actors (NavigationPoints, PlayerStarts, Doors, Movers, Spawners, Pickups, Buttons, Ladders, Objectives)
+    std::vector<FVector> coreFencePts;
+    std::vector<FVector> extraFencePts;
+    std::vector<FVector> awarenessFencePts;
     std::vector<FVector> rawSeeds;
     std::vector<FVector> navPoints;
     std::vector<DoorRecord> doors;
+    std::vector<MoverRecord> movers;
     std::vector<PoiRecord> pois;
+    UClass* moverStaticCls = g_fnMoverStaticClass ? g_fnMoverStaticClass() : nullptr;
 
     ActorArrayView actors = DiscoverLevelActorsArray(xLevel, levelInfo, reinterpret_cast<AActor*>(pc));
+    bool hasBlockingVolumes = !(actors.data && actors.count > 0); // default true if actor list unavailable
     ScanLog("Scan start map='%s' title='%s' actors=%d (ULevel+0x%X) step=%.1f maxCells=%d",
             sum.mapName.c_str(), levelTitle.c_str(), actors.count, actors.foundOffset, g_cfg.gridStep, g_cfg.maxCells);
     FlushScanLog();
@@ -1389,28 +1819,27 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                 }
             }
 
-            // Check attached DoorModel pointers (LeftHingeDoorModel / RightHingeDoorModel)
+            // Check attached DoorModel pointers (SingleDoor.DoorModel + DoubleDoor Left/RightHingeDoorModel)
             // Capture each visible leaf's live world hinge location & current rotation yaw!
-            int32_t offLeftModel = -1, offRightModel = -1;
+            int32_t offSingleModel = -1, offLeftModel = -1, offRightModel = -1;
+            const bool hasSingleProp = FindPropertyInClass(cls, L"DoorModel", offSingleModel);
             const bool hasLeftProp = FindPropertyInClass(cls, L"LeftHingeDoorModel", offLeftModel);
             const bool hasRightProp = FindPropertyInClass(cls, L"RightHingeDoorModel", offRightModel);
-            if (hasLeftProp || hasRightProp) {
+            if (hasSingleProp || hasLeftProp || hasRightProp) {
+                void* singlePtr = hasSingleProp ? ReadPtr(a, offSingleModel) : nullptr;
                 void* leftPtr = hasLeftProp ? ReadPtr(a, offLeftModel) : nullptr;
                 void* rightPtr = hasRightProp ? ReadPtr(a, offRightModel) : nullptr;
-                if (IsLiveVisibleActorPtr(leftPtr)) {
-                    const FVector ml = ReadVec(leftPtr, g_off.actorLoc);
-                    const FRotator mr = (g_off.actorRot >= 0) ? ReadRot(leftPtr, g_off.actorRot) : FRotator{0, 0, 0};
+                auto addDoorModelPtr = [&](char side, void* ptr, void* dupA, void* dupB) {
+                    if (!ptr || ptr == dupA || ptr == dupB || !IsLiveVisibleActorPtr(ptr)) return;
+                    const FVector ml = ReadVec(ptr, g_off.actorLoc);
+                    const FRotator mr = (g_off.actorRot >= 0) ? ReadRot(ptr, g_off.actorRot) : FRotator{0, 0, 0};
                     if (std::isfinite(ml.X) && std::isfinite(ml.Y) && std::isfinite(ml.Z)) {
-                        d.models.push_back({'L', ml.X, ml.Y, ml.Z, mr.Yaw & 65535});
+                        d.models.push_back({side, ml.X, ml.Y, ml.Z, mr.Yaw & 65535});
                     }
-                }
-                if (IsLiveVisibleActorPtr(rightPtr)) {
-                    const FVector ml = ReadVec(rightPtr, g_off.actorLoc);
-                    const FRotator mr = (g_off.actorRot >= 0) ? ReadRot(rightPtr, g_off.actorRot) : FRotator{0, 0, 0};
-                    if (std::isfinite(ml.X) && std::isfinite(ml.Y) && std::isfinite(ml.Z)) {
-                        d.models.push_back({'R', ml.X, ml.Y, ml.Z, mr.Yaw & 65535});
-                    }
-                }
+                };
+                addDoorModelPtr('L', singlePtr, nullptr, nullptr);
+                addDoorModelPtr('L', leftPtr, singlePtr, nullptr);
+                addDoorModelPtr('R', rightPtr, singlePtr, leftPtr);
                 if (d.models.size() >= 2) {
                     d.isDouble = true;
                 }
@@ -1435,15 +1864,37 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                         d.noDoor ? 1 : 0, d.isOpen ? 1 : 0, d.openDir, d.isLocked ? 1 : 0);
             }
 
-            // Also seed both sides of every doorway (even empty frames) so rooms are never missed!
+            // Seed both sides of every doorway (40 UU standard + 68 UU for thick bunker/vault walls!)
             constexpr float kRotToRad = 3.14159265358979323846f / 32768.0f;
             const float rad = static_cast<float>(d.yaw) * kRotToRad;
             const float fx = std::cos(rad);
             const float fy = std::sin(rad);
-            rawSeeds.push_back({d.x + fx * 40.0f, d.y + fy * 40.0f, d.z + 24.0f});
-            rawSeeds.push_back({d.x - fx * 40.0f, d.y - fy * 40.0f, d.z + 24.0f});
-            rawSeeds.push_back({d.x - fy * 40.0f, d.y + fx * 40.0f, d.z + 24.0f});
-            rawSeeds.push_back({d.x + fy * 40.0f, d.y - fx * 40.0f, d.z + 24.0f});
+            static constexpr float kDoorSeedDists[2] = { 40.0f, 68.0f };
+            for (float dd : kDoorSeedDists) {
+                rawSeeds.push_back({d.x + fx * dd, d.y + fy * dd, d.z + 24.0f});
+                rawSeeds.push_back({d.x - fx * dd, d.y - fy * dd, d.z + 24.0f});
+                rawSeeds.push_back({d.x - fy * dd, d.y + fx * dd, d.z + 24.0f});
+                rawSeeds.push_back({d.x + fy * dd, d.y - fx * dd, d.z + 24.0f});
+            }
+            coreFencePts.push_back(loc);
+            return;
+        }
+
+        // Check UE2 Engine.Mover (electric sliding doors, rolling gates, rotating/sliding bridges, elevators)
+        const bool isMover = (IsValidPtr(moverStaticCls) && g_fnIsA(reinterpret_cast<const UObject*>(a), moverStaticCls)) ||
+                             ClassInheritsNameI(cls, L"Mover");
+        if (isMover) {
+            MoverRecord mr{};
+            std::vector<FVector> mSeeds;
+            if (ExtractMoverRecord(a, cls, mr, mSeeds)) {
+                for (const auto& ms : mSeeds) rawSeeds.push_back(ms);
+                for (const auto& obb : mr.keyObbs) {
+                    const float halfSpan = std::max(obb.w, obb.d) * 0.5f;
+                    extraFencePts.push_back({obb.cx - halfSpan, obb.cy - halfSpan, obb.zMin});
+                    extraFencePts.push_back({obb.cx + halfSpan, obb.cy + halfSpan, obb.zMax});
+                }
+                movers.push_back(std::move(mr));
+            }
             return;
         }
 
@@ -1465,6 +1916,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             pois.push_back(p);
             rawSeeds.push_back(loc);
             navPoints.push_back(loc);
+            coreFencePts.push_back(loc);
             return;
         }
 
@@ -1482,12 +1934,58 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             p.label = WideToUtf8(nm ? nm : L"POI");
             pois.push_back(p);
             rawSeeds.push_back(loc);
+            coreFencePts.push_back(loc);
             return;
         }
 
         if (ClassInheritsNameI(cls, L"NavigationPoint")) {
             rawSeeds.push_back(loc);
             navPoints.push_back(loc);
+            coreFencePts.push_back(loc);
+            return;
+        }
+
+        // Expanded gameplay seeds (eliminates 115 fence-clipped maps & 57 unseeded-room maps across the corpus!)
+        if (ClassInheritsNameI(cls, L"SpawnerBase") ||
+            ClassInheritsNameI(cls, L"EnemySpawner") ||
+            ClassInheritsNameI(cls, L"HostageSpawner") ||
+            ClassInheritsNameI(cls, L"MPSpawner") ||
+            ClassInheritsNameI(cls, L"HandheldEquipmentPickup") ||
+            ClassNameContainsI(cls, L"Training_Button") ||
+            ClassNameContainsI(cls, L"TrainingButton") ||
+            ClassInheritsNameI(cls, L"UseTrigger") ||
+            ClassNameContainsI(cls, L"PopupRWO")) {
+            if (!IsActorInSkyZone(a)) {
+                rawSeeds.push_back(loc);
+                if (!IsActorEmbeddedInSolidBsp(a)) {
+                    extraFencePts.push_back(loc);
+                }
+            }
+            return;
+        }
+
+        if (ClassInheritsNameI(cls, L"LadderVolume")) {
+            if (!IsActorInSkyZone(a)) {
+                float halfH = (g_off.actorColHeight >= 0) ? ReadFloat(a, g_off.actorColHeight) : 96.0f;
+                if (!std::isfinite(halfH) || halfH < 32.0f || halfH > 1024.0f) halfH = 96.0f;
+                rawSeeds.push_back({loc.X, loc.Y, loc.Z - halfH + 32.0f});
+                rawSeeds.push_back({loc.X, loc.Y, loc.Z + halfH + 32.0f});
+                extraFencePts.push_back(loc);
+            }
+            return;
+        }
+
+        if (ClassInheritsNameI(cls, L"BlockingVolume")) {
+            hasBlockingVolumes = true;
+            return;
+        }
+
+        if (ClassInheritsNameI(cls, L"AwarenessPoint")) {
+            if (!IsActorInSkyZone(a) && !IsActorEmbeddedInSolidBsp(a)) {
+                rawSeeds.push_back(loc);
+                awarenessFencePts.push_back(loc);
+            }
+            return;
         }
     };
 
@@ -1503,6 +2001,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
                 rawSeeds.push_back(loc);
                 navPoints.push_back(loc);
+                coreFencePts.push_back(loc);
             }
             nav = static_cast<AActor*>(ReadPtr(nav, g_off.navNext));
         }
@@ -1510,9 +2009,13 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
 
     // Always include current player/camera location as fallback seed
     if (IsValidPtr(pawn)) {
-        rawSeeds.push_back(ReadVec(pawn, g_off.actorLoc));
+        const FVector pl = ReadVec(pawn, g_off.actorLoc);
+        rawSeeds.push_back(pl);
+        coreFencePts.push_back(pl);
     } else {
-        rawSeeds.push_back(ReadVec(pc, g_off.actorLoc));
+        const FVector cl = ReadVec(pc, g_off.actorLoc);
+        rawSeeds.push_back(cl);
+        coreFencePts.push_back(cl);
     }
 
     if (rawSeeds.empty()) {
@@ -1520,25 +2023,45 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         return sum;
     }
 
-    // Compute safe spatial bounding fence around all seeds & doors
-    float minX = rawSeeds[0].X, maxX = rawSeeds[0].X;
-    float minY = rawSeeds[0].Y, maxY = rawSeeds[0].Y;
-    float minZ = rawSeeds[0].Z, maxZ = rawSeeds[0].Z;
-    for (const auto& s : rawSeeds) {
+    // Compute outlier-protected spatial bounding fence around all gameplay seeds, doors, spawners, pickups & tactical Movers
+    const std::vector<FVector>& basePts = !coreFencePts.empty() ? coreFencePts : rawSeeds;
+    float coreMinX = basePts[0].X, coreMaxX = basePts[0].X;
+    float coreMinY = basePts[0].Y, coreMaxY = basePts[0].Y;
+    float coreMinZ = basePts[0].Z, coreMaxZ = basePts[0].Z;
+    for (const auto& s : basePts) {
+        if (s.X < coreMinX) coreMinX = s.X;
+        if (s.X > coreMaxX) coreMaxX = s.X;
+        if (s.Y < coreMinY) coreMinY = s.Y;
+        if (s.Y > coreMaxY) coreMaxY = s.Y;
+        if (s.Z < coreMinZ) coreMinZ = s.Z;
+        if (s.Z > coreMaxZ) coreMaxZ = s.Z;
+    }
+    float minX = coreMinX, maxX = coreMaxX;
+    float minY = coreMinY, maxY = coreMaxY;
+    float minZ = coreMinZ, maxZ = coreMaxZ;
+    auto expandFenceClamped = [&](const FVector& s, float maxOutlierDist) {
+        if (!std::isfinite(s.X) || !std::isfinite(s.Y) || !std::isfinite(s.Z)) return;
+        if (s.X < coreMinX - maxOutlierDist || s.X > coreMaxX + maxOutlierDist ||
+            s.Y < coreMinY - maxOutlierDist || s.Y > coreMaxY + maxOutlierDist) {
+            return;
+        }
         if (s.X < minX) minX = s.X;
         if (s.X > maxX) maxX = s.X;
         if (s.Y < minY) minY = s.Y;
         if (s.Y > maxY) maxY = s.Y;
         if (s.Z < minZ) minZ = s.Z;
         if (s.Z > maxZ) maxZ = s.Z;
-    }
+    };
+    for (const auto& s : extraFencePts) expandFenceClamped(s, 3200.0f);
+    for (const auto& s : awarenessFencePts) expandFenceClamped(s, 2000.0f);
+
     const float pad = g_cfg.boundPadding;
     const float fenceMinX = minX - pad;
     const float fenceMaxX = maxX + pad;
     const float fenceMinY = minY - pad;
     const float fenceMaxY = maxY + pad;
-    const float fenceMinZ = minZ - 512.0f;
-    const float fenceMaxZ = maxZ + 512.0f;
+    const float fenceMinZ = minZ - 640.0f;
+    const float fenceMaxZ = maxZ + 640.0f;
 
     // 2. 2.5D BFS Flood Fill + Exact SWAT4 Eye-Height Static World LiDAR
     // Verified from SwatPawn.ini:
@@ -1647,18 +2170,27 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         return static_cast<int32_t>(newIdx);
     };
 
-    // Snap seeds onto real walkable floors
+    // Snap seeds onto real walkable floors (two-stage vertical snap locks onto upper catwalks first,
+    // then extends to -320 UU for high-placed spawns like a-hawkfinal; 8-neighbor jitter rescues wall-touching seeds!)
+    static constexpr int32_t kJitterDx[17] = { 0,  1, -1,  0,  0,  1, -1,  1, -1,  2, -2,  0,  0,  2, -2,  2, -2 };
+    static constexpr int32_t kJitterDy[17] = { 0,  0,  0,  1, -1,  1,  1, -1, -1,  0,  0,  2, -2,  2,  2, -2, -2 };
     size_t validSeeds = 0;
     for (const auto& s : rawSeeds) {
-        const int32_t gx = static_cast<int32_t>(std::floor(s.X * invStep));
-        const int32_t gy = static_cast<int32_t>(std::floor(s.Y * invStep));
-        const float cx = (static_cast<float>(gx) + 0.5f) * step;
-        const float cy = (static_cast<float>(gy) + 0.5f) * step;
-        float floorZ = 0.0f;
-        if (FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z + 36.0f, s.Z - 260.0f, floorZ) &&
-            HasHeadroomAt(xLevel, traceIgnore, cx, cy, floorZ, headroomH)) {
-            if (tryInsertCell(gx, gy, floorZ) >= 0) {
-                ++validSeeds;
+        const int32_t gx0 = static_cast<int32_t>(std::floor(s.X * invStep));
+        const int32_t gy0 = static_cast<int32_t>(std::floor(s.Y * invStep));
+        for (int ji = 0; ji < 17; ++ji) {
+            const int32_t gx = gx0 + kJitterDx[ji];
+            const int32_t gy = gy0 + kJitterDy[ji];
+            const float cx = (static_cast<float>(gx) + 0.5f) * step;
+            const float cy = (static_cast<float>(gy) + 0.5f) * step;
+            float floorZ = 0.0f;
+            const bool gotFl = FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z + 36.0f, s.Z - 140.0f, floorZ, hasBlockingVolumes) ||
+                               FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z - 132.0f, s.Z - 320.0f, floorZ, hasBlockingVolumes);
+            if (gotFl && HasHeadroomAt(xLevel, traceIgnore, cx, cy, floorZ, headroomH)) {
+                if (tryInsertCell(gx, gy, floorZ) >= 0) {
+                    ++validSeeds;
+                }
+                break;
             }
         }
     }
@@ -1850,7 +2382,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             } else {
                 const bool hasFloor = FindFloorAt(
                     xLevel, traceIgnore, nx, ny,
-                    z + maxStepUp + 16.0f, z - maxDropDown - 8.0f, nFloorZ);
+                    z + maxStepUp + 16.0f, z - maxDropDown - 8.0f, nFloorZ, hasBlockingVolumes);
                 const float dz = hasFloor ? (nFloorZ - z) : -9999.0f;
                 const bool stepOk = hasFloor && (dz <= maxStepUp) && (dz >= -maxDropDown);
                 stepAndHeadroomOk = stepOk && HasHeadroomAt(xLevel, traceIgnore, nx, ny, nFloorZ, headroomH);
@@ -1881,7 +2413,11 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                 const int32_t nbIdx = (existingNbIdx >= 0) ? existingNbIdx : tryInsertCell(ngx, ngy, nFloorZ);
                 if (nbIdx >= 0) {
                     cells[curIdx].openMask |= static_cast<uint8_t>(1u << dir);
-                    cells[static_cast<size_t>(nbIdx)].openMask |= static_cast<uint8_t>(1u << (dir ^ 1));
+                    // Only cache the reverse edge as symmetric-open when the step is reversible (<= maxStepUp);
+                    // steep 25..44 UU drop-downs are one-way and must NOT suppress lower-side wall/railing checks!
+                    if (std::fabs(nFloorZ - z) <= maxStepUp) {
+                        cells[static_cast<size_t>(nbIdx)].openMask |= static_cast<uint8_t>(1u << (dir ^ 1));
+                    }
                 }
             } else {
                 // Unwalkable, yet at least one player sightline (standing 112 UU or crouched 80 UU) sees across!
@@ -1939,6 +2475,95 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         return sum;
     }
 
+    // Stage 3 Mover post-BFS cleanup:
+    //   (a) Playable-hull proximity check against scanned cells (drops off-map submarines / 492-UU chandeliers)
+    //   (b) Co-moving elevator ceiling-trim dedup (drops flat lights welded to elevator roofs)
+    //   (c) Deterministic sort by UE2 object name + double-leaf sliding door pairing + M1..MN IDs
+    if (!movers.empty()) {
+        auto hasNearbyScannedCell = [&](float px, float py, float zMin, float zMax) -> bool {
+            const int32_t cgx = static_cast<int32_t>(std::floor(px * invStep));
+            const int32_t cgy = static_cast<int32_t>(std::floor(py * invStep));
+            const int32_t rCells = static_cast<int32_t>(std::ceil(320.0f * invStep));
+            const int32_t stride = (rCells > 10) ? 2 : 1;
+            for (int32_t dx = -rCells; dx <= rCells; dx += stride) {
+                for (int32_t dy = -rCells; dy <= rCells; dy += stride) {
+                    for (uint32_t idx = xyTiles.getHead(cgx + dx, cgy + dy); idx != kNoNext; idx = cellNext[idx]) {
+                        const float cz = cells[idx].z;
+                        if (cz >= zMin - 220.0f && cz <= zMax + 160.0f) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::vector<MoverRecord> keptMovers;
+        keptMovers.reserve(movers.size());
+        for (auto& m : movers) {
+            bool nearPlayable = false;
+            for (const auto& obb : m.keyObbs) {
+                const float rad = obb.yawDeg * (swat4mover::kPi / 180.0f);
+                const float ux = std::cos(rad) * (obb.w * 0.5f);
+                const float uy = std::sin(rad) * (obb.w * 0.5f);
+                if (hasNearbyScannedCell(obb.cx, obb.cy, obb.zMin, obb.zMax) ||
+                    hasNearbyScannedCell(obb.cx + ux, obb.cy + uy, obb.zMin, obb.zMax) ||
+                    hasNearbyScannedCell(obb.cx - ux, obb.cy - uy, obb.zMin, obb.zMax)) {
+                    nearPlayable = true;
+                    break;
+                }
+            }
+            if (nearPlayable) keptMovers.push_back(std::move(m));
+        }
+
+        // Remove co-moving flat elevator ceiling-trim fixtures (h <= 24 UU inside taller Elevator cabin)
+        std::vector<MoverRecord> dedupMovers;
+        dedupMovers.reserve(keptMovers.size());
+        for (size_t i = 0; i < keptMovers.size(); ++i) {
+            const auto& m = keptMovers[i];
+            bool isCeilingTrim = false;
+            if (!m.keyObbs.empty() && m.keyObbs[0].h <= 24.0f) {
+                for (size_t j = 0; j < keptMovers.size(); ++j) {
+                    if (i == j) continue;
+                    const auto& c = keptMovers[j];
+                    if (c.kind != swat4mover::MoverKind::Elevator || c.keyObbs.empty() || c.keyObbs[0].h < 120.0f) continue;
+                    if (std::fabs(m.moveDx - c.moveDx) <= 16.0f &&
+                        std::fabs(m.moveDy - c.moveDy) <= 16.0f &&
+                        std::fabs(m.moveDz - c.moveDz) <= 16.0f &&
+                        m.keyObbs[0].zMin >= c.keyObbs[0].zMin + 120.0f &&
+                        swat4mover::PointToObb2DDistance(m.keyObbs[0].cx, m.keyObbs[0].cy, c.keyObbs[0]) <= 24.0f) {
+                        isCeilingTrim = true;
+                        break;
+                    }
+                }
+            }
+            if (!isCeilingTrim) dedupMovers.push_back(m);
+        }
+
+        std::sort(dedupMovers.begin(), dedupMovers.end(), [](const MoverRecord& a, const MoverRecord& b) {
+            return a.name < b.name;
+        });
+
+        std::vector<swat4mover::PairCandidate> pairCands;
+        pairCands.reserve(dedupMovers.size());
+        for (const auto& m : dedupMovers) {
+            swat4mover::PairCandidate pcCand{};
+            pcCand.kind = m.kind;
+            pcCand.obb0 = m.keyObbs[0];
+            pcCand.moveDx = m.moveDx;
+            pcCand.moveDy = m.moveDy;
+            pairCands.push_back(pcCand);
+        }
+        swat4mover::AssignDoubleSlidingPairs(pairCands);
+        for (size_t i = 0; i < dedupMovers.size(); ++i) {
+            dedupMovers[i].pairGroup = pairCands[i].pairGroup;
+            char idBuf[24] = {};
+            std::snprintf(idBuf, sizeof(idBuf), "M%u", static_cast<unsigned>(i + 1));
+            dedupMovers[i].id = idBuf;
+        }
+        movers.swap(dedupMovers);
+    }
+
     // 3. Write compact scan JSON directly to disk (pump window during huge multi-million cell writes!)
     if (hitMemGuard) {
         ScanLog("Notice: 32-bit virtual memory safety guard stopped BFS early at %zu cells to prevent OOM.", cells.size());
@@ -1988,6 +2613,28 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         std::fprintf(fp, "],\"name\":\"%s\",\"cls\":\"%s\"}%s\n",
                      JsonEscape(d.name).c_str(), JsonEscape(d.clsName).c_str(),
                      (i + 1 < doors.size()) ? "," : "");
+    }
+    std::fprintf(fp, "  ],\n");
+
+    // Interactive tactical Movers (electric sliding doors, rolling gates, rotating/sliding bridges, elevators)
+    std::fprintf(fp, "  \"movers\": [\n");
+    for (size_t i = 0; i < movers.size(); ++i) {
+        const auto& m = movers[i];
+        const auto& ob = m.liveObb;
+        std::fprintf(fp, "    {\"id\":\"%s\",\"name\":\"%s\",\"tag\":\"%s\",\"cls\":\"%s\",\"kind\":\"%s\",\"pair\":%d,"
+                         "\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"z_min\":%.1f,\"z_max\":%.1f,\"yaw\":%.1f,\"w\":%.1f,\"d\":%.1f,\"h\":%.1f,"
+                         "\"key\":%u,\"num_keys\":%u,\"move_time\":%.2f,\"stay_open\":%.1f,\"once\":%d,\"keys\":[",
+                     JsonEscape(m.id).c_str(), JsonEscape(m.name).c_str(), JsonEscape(m.tag).c_str(),
+                     JsonEscape(m.clsName).c_str(), swat4mover::MoverKindName(m.kind), m.pairGroup,
+                     ob.cx, ob.cy, (ob.zMin + ob.zMax) * 0.5f, ob.zMin, ob.zMax, ob.yawDeg, ob.w, ob.d, ob.h,
+                     static_cast<unsigned>(m.keyNum), static_cast<unsigned>(m.numKeys),
+                     m.moveTime, m.stayOpenTime, m.triggerOnce ? 1 : 0);
+        for (size_t k = 0; k < m.keyObbs.size(); ++k) {
+            const auto& ko = m.keyObbs[k];
+            std::fprintf(fp, "%s[%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f]",
+                         (k > 0) ? "," : "", ko.cx, ko.cy, ko.zMin, ko.zMax, ko.yawDeg, ko.w, ko.d);
+        }
+        std::fprintf(fp, "]}%s\n", (i + 1 < movers.size()) ? "," : "");
     }
     std::fprintf(fp, "  ],\n");
 
@@ -2047,12 +2694,14 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     sum.maxCells = maxCells;
     sum.wallHitCount = wallHits.size();
     sum.doorCount = doors.size();
+    sum.moverCount = movers.size();
     sum.elapsedMs = static_cast<uint32_t>(GetTickCount64() - t0);
 
-    ScanLog("Scan complete map='%s': cells=%zu/%zu truncated=%d wallHits=%zu doors=%zu seeds=%zu smCycleGuards=%llu elapsed=%ums -> %ls",
+    const uint64_t smHitsDelta = g_smCycleGuardsHit.load(std::memory_order_relaxed) - smHitsBefore;
+    ScanLog("Scan complete map='%s': cells=%zu/%zu truncated=%d wallHits=%zu doors=%zu movers=%zu seeds=%zu smCycleGuards=%llu elapsed=%ums -> %ls",
             sum.mapName.c_str(), sum.cellCount, sum.maxCells, sum.truncated ? 1 : 0,
-            sum.wallHitCount, sum.doorCount, sum.seedCount,
-            static_cast<unsigned long long>(g_smCycleGuardsHit), sum.elapsedMs, sum.outPath.c_str());
+            sum.wallHitCount, sum.doorCount, sum.moverCount, sum.seedCount,
+            static_cast<unsigned long long>(smHitsDelta), sum.elapsedMs, sum.outPath.c_str());
     FlushScanLog();
     return sum;
 }
@@ -2118,17 +2767,30 @@ static void __fastcall Hooked_PlayerTick(APlayerController* pc, void* /*edx*/, f
         g_origPlayerTick(pc, deltaTime);
         return;
     }
+    if (g_gameThreadId == 0) {
+        g_gameThreadId = GetCurrentThreadId();
+    }
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        g_smCheckDepth[i] = 0;
+        g_smCheckVisits[i] = 0;
+    }
 
     if (!g_configLoaded) {
         g_configLoaded = true;
         g_cfg = LoadScanConfig(false);
-        ScanLog("Swat4MapScan (winmm.dll) active: Enabled=%d GridStep=%.1f MaxCells=%d ScanVK=0x%02X BatchVK=0x%02X ReloadVK=0x%02X AutoScan=%d HookMode=%s SingleLineCheck=%p SmCycleGuard=%d(off=0x%X)",
+        int activeSmGuards = 0;
+        for (int i = 0; i < kSmGuardSlotCount; ++i) {
+            if (g_patchSmCheckNodes[i].active) ++activeSmGuards;
+        }
+        ScanLog("Swat4MapScan (winmm.dll) active: Enabled=%d GridStep=%.1f MaxCells=%d ScanVK=0x%02X BatchVK=0x%02X ReloadVK=0x%02X AutoScan=%d HookMode=%s SingleLineCheck=%p SmCycleGuard=%d/%d(off=0x%X,maxD=%d,maxV=%d) MoverBBox=%d",
                 g_cfg.enabled ? 1 : 0, g_cfg.gridStep, g_cfg.maxCells, g_cfg.scanVk, g_cfg.batchVk, g_cfg.reloadVk,
                 g_cfg.autoScanOnLoad ? 1 : 0,
                 g_patchPlayerTick.chained ? "chained-over-existing" : "direct-trampoline",
                 reinterpret_cast<void*>(g_fnSingleLineCheck),
-                g_patchSmCheckNode.active ? 1 : 0,
-                g_smCollisionNodesOff >= 0 ? static_cast<unsigned>(g_smCollisionNodesOff) : 0u);
+                activeSmGuards, kSmGuardSlotCount,
+                g_smCollisionNodesOff >= 0 ? static_cast<unsigned>(g_smCollisionNodesOff) : 0u,
+                kMaxSmDepth, kMaxSmVisits,
+                (g_fnSmGetRenderBBox != nullptr) ? 1 : 0);
         FlushScanLog();
     }
 
@@ -2176,11 +2838,12 @@ static void __fastcall Hooked_PlayerTick(APlayerController* pc, void* /*edx*/, f
                     std::wstring wmap = Utf8ToWide(s.mapName);
                     std::swprintf(msg, 220,
                                   s.truncated
-                                      ? L"[c=ffcc44][MapScan] Saved %ls (%u cells TRUNCATED, %u doors, %ums)"
-                                      : L"[c=66ff99][MapScan] Saved %ls (%u cells, %u doors, %ums)",
+                                      ? L"[c=ffcc44][MapScan] Saved %ls (%u cells TRUNCATED, %u doors, %u movers, %ums)"
+                                      : L"[c=66ff99][MapScan] Saved %ls (%u cells, %u doors, %u movers, %ums)",
                                   wmap.c_str(),
                                   static_cast<unsigned>(s.cellCount),
                                   static_cast<unsigned>(s.doorCount),
+                                  static_cast<unsigned>(s.moverCount),
                                   static_cast<unsigned>(s.elapsedMs));
                 } else if (s.aborted) {
                     std::wstring wmap = Utf8ToWide(s.mapName);
@@ -2253,11 +2916,12 @@ static void __fastcall Hooked_PlayerTick(APlayerController* pc, void* /*edx*/, f
                     std::wstring wmap = Utf8ToWide(s.mapName);
                     std::swprintf(msg, 220,
                                   s.truncated
-                                      ? L"[c=ffcc44][MapScan] Auto-saved %ls (%u cells TRUNCATED, %u doors, %ums)"
-                                      : L"[c=66ff99][MapScan] Auto-saved %ls (%u cells, %u doors, %ums)",
+                                      ? L"[c=ffcc44][MapScan] Auto-saved %ls (%u cells TRUNCATED, %u doors, %u movers, %ums)"
+                                      : L"[c=66ff99][MapScan] Auto-saved %ls (%u cells, %u doors, %u movers, %ums)",
                                   wmap.c_str(),
                                   static_cast<unsigned>(s.cellCount),
                                   static_cast<unsigned>(s.doorCount),
+                                  static_cast<unsigned>(s.moverCount),
                                   static_cast<unsigned>(s.elapsedMs));
                     SendHudChatText(pc, msg);
                 }
@@ -2315,6 +2979,13 @@ bool TryInstallScannerHooksDeferred(uint64_t d3dLoadedMs) {
     g_fnFStringDtor = reinterpret_cast<FnFStringDtor>(GetProcAddress(hCore, "??1FString@@QAE@XZ"));
     g_fnUPropertyStaticClass = reinterpret_cast<FnStaticClass>(GetProcAddress(hCore, "?StaticClass@UProperty@@SAPAVUClass@@XZ"));
     g_fnUBoolPropertyStaticClass = reinterpret_cast<FnStaticClass>(GetProcAddress(hCore, "?StaticClass@UBoolProperty@@SAPAVUClass@@XZ"));
+    g_fnFNameSafeString = reinterpret_cast<FnFNameSafeString>(GetProcAddress(hCore, "?SafeString@FName@@SAPBGW4EName@@@Z"));
+    g_fnFNameGetMaxNames = reinterpret_cast<FnFNameGetMaxNames>(GetProcAddress(hCore, "?GetMaxNames@FName@@SAHXZ"));
+    g_fnMoverStaticClass = reinterpret_cast<FnStaticClass>(GetProcAddress(hEngine, "?StaticClass@AMover@@SAPAVUClass@@XZ"));
+    g_fnSmGetRenderBBox = reinterpret_cast<FnPrimitiveGetRenderBBox>(
+        GetProcAddress(hEngine, "?GetRenderBoundingBox@UStaticMesh@@UAE?AVFBox@@PBVAActor@@@Z"));
+    g_fnModelGetRenderBBox = reinterpret_cast<FnPrimitiveGetRenderBBox>(
+        GetProcAddress(hEngine, "?GetRenderBoundingBox@UModel@@UAE?AVFBox@@PBVAActor@@@Z"));
     g_fnSingleLineCheck = reinterpret_cast<FnSingleLineCheck>(
         GetProcAddress(hEngine, "?SingleLineCheck@ULevel@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@2KV4@@Z"));
 
@@ -2354,8 +3025,10 @@ void UninstallScannerHooks() {
     WinLockGuard lk(g_hookLock);
     if (!g_hooksInstalled.exchange(false)) return;
     CloseScanLog();
-    RemoveDetour(g_patchSmCheckNode);
-    g_origSmCheckNode = nullptr;
+    for (int i = 0; i < kSmGuardSlotCount; ++i) {
+        RemoveDetour(g_patchSmCheckNodes[i]);
+        g_origSmCheckNodes[i] = nullptr;
+    }
     RemoveDetour(g_patchPlayerTick);
     g_origPlayerTick = nullptr;
     g_localPC = nullptr;

@@ -28,7 +28,7 @@ void __cdecl EnsureRealMsimg32Loaded();
 
 namespace {
 
-HMODULE g_realMsimg32 = nullptr;
+std::atomic<HMODULE> g_realMsimg32{nullptr};
 WinLock g_msimgLock;
 HANDLE g_bootThread = nullptr;
 std::atomic<bool> g_shuttingDown{false};
@@ -117,7 +117,7 @@ DWORD WINAPI BootstrapThreadProc(LPVOID) {
         return 0;
     }
 
-    for (int attempt = 0; attempt < 300; ++attempt) {
+    for (int attempt = 0; attempt < 1200; ++attempt) {
         if (g_shuttingDown.load(std::memory_order_acquire)) return 0;
         if (GetModuleHandleW(L"Core.dll") != nullptr &&
             GetModuleHandleW(L"Engine.dll") != nullptr) {
@@ -133,24 +133,25 @@ DWORD WINAPI BootstrapThreadProc(LPVOID) {
 } // namespace
 
 extern "C" void __cdecl EnsureRealMsimg32Loaded() {
-    if (g_realMsimg32) return;
+    if (g_realMsimg32.load(std::memory_order_acquire)) return;
     WinLockGuard lk(g_msimgLock);
-    if (g_realMsimg32) return;
+    if (g_realMsimg32.load(std::memory_order_relaxed)) return;
 
     wchar_t sysDir[MAX_PATH] = {};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring sysPath = std::wstring(sysDir) + L"\\msimg32.dll";
-    g_realMsimg32 = LoadLibraryW(sysPath.c_str());
-    if (!g_realMsimg32) return;
+    HMODULE mod = LoadLibraryW(sysPath.c_str());
+    if (!mod) return;
 
-    g_fn_vSetDdrawflag = ResolveRealModuleExport(g_realMsimg32, "vSetDdrawflag");
-    g_fn_AlphaBlend = ResolveRealModuleExport(g_realMsimg32, "AlphaBlend");
-    g_fn_DllInitialize = ResolveRealModuleExport(g_realMsimg32, "DllInitialize");
-    g_fn_GradientFill = ResolveRealModuleExport(g_realMsimg32, "GradientFill");
-    g_fn_TransparentBlt = ResolveRealModuleExport(g_realMsimg32, "TransparentBlt");
+    g_fn_vSetDdrawflag = ResolveRealModuleExport(mod, "vSetDdrawflag");
+    g_fn_AlphaBlend = ResolveRealModuleExport(mod, "AlphaBlend");
+    g_fn_DllInitialize = ResolveRealModuleExport(mod, "DllInitialize");
+    g_fn_GradientFill = ResolveRealModuleExport(mod, "GradientFill");
+    g_fn_TransparentBlt = ResolveRealModuleExport(mod, "TransparentBlt");
+    g_realMsimg32.store(mod, std::memory_order_release);
 }
 
-#define DEFINE_MSIMG_STUB(sym) \
+#define DEFINE_MSIMG_STUB(sym, retBytes) \
     __asm__( \
         ".section .text\n" \
         ".globl _Proxy_" #sym "\n" \
@@ -168,14 +169,14 @@ extern "C" void __cdecl EnsureRealMsimg32Loaded() {
         "    jmp dword ptr [_g_fn_" #sym "]\n" \
         "2:\n" \
         "    xor eax, eax\n" \
-        "    ret\n" \
+        "    ret " #retBytes "\n" \
     );
 
-DEFINE_MSIMG_STUB(vSetDdrawflag)
-DEFINE_MSIMG_STUB(AlphaBlend)
-DEFINE_MSIMG_STUB(DllInitialize)
-DEFINE_MSIMG_STUB(GradientFill)
-DEFINE_MSIMG_STUB(TransparentBlt)
+DEFINE_MSIMG_STUB(vSetDdrawflag, 0)
+DEFINE_MSIMG_STUB(AlphaBlend, 44)
+DEFINE_MSIMG_STUB(DllInitialize, 12)
+DEFINE_MSIMG_STUB(GradientFill, 24)
+DEFINE_MSIMG_STUB(TransparentBlt, 44)
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {
@@ -187,15 +188,15 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         g_shuttingDown.store(true, std::memory_order_release);
         if (lpReserved == nullptr) {
+            // Never WaitForSingleObject on worker threads inside DllMain (OS Loader-Lock deadlock!).
             if (g_bootThread) {
-                WaitForSingleObject(g_bootThread, 1000);
                 CloseHandle(g_bootThread);
                 g_bootThread = nullptr;
             }
             ShutdownRecorderHooks();
-            if (g_realMsimg32) {
-                FreeLibrary(g_realMsimg32);
-                g_realMsimg32 = nullptr;
+            HMODULE mod = g_realMsimg32.exchange(nullptr, std::memory_order_acq_rel);
+            if (mod) {
+                FreeLibrary(mod);
             }
         } else {
             FlushActiveRoundOnExit();

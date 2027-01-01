@@ -7,6 +7,30 @@ Official Chinese Community live update log: [https://swat4.cn/upd/replay](https:
 
 ---
 
+## [2027-01-02]
+
+### Added
+- Full end-to-end support for interactive map movers (`Engine.Mover`, covering electric sliding doors, double sliding doors, rolling gates, elevators/lifts, and moving bridges) across the map scanner, blueprint tool, server recorder, and web player—including real-time motion/open-close animation, travel track guides, operator attribution, event feed entries, and bilingual legend items.
+- Added multiplayer CO-OP compliance shout and interactive goal tracking in the recorder, capturing server-side officer compliance shouts (`ServerIssueCompliance`) and native `Touch` events on VIP/item goals.
+- Added legacy ballistic self-healing and bilingual door-lock (`door_lock`) labels in the web player, automatically trimming bogus `(0,0,0)` terminal hops and reclassifying wide-angle bent legacy trajectories previously mislabeled as penetration back to ricochets.
+
+### Changed
+- Upgraded the map scanner (`winmm.dll`) architecture: raised walkable cell capacity to 10,000,000 (removing the legacy low cap) with on-demand `ESC` abort, added non-zero-extent ground probes for stair-ramp `BlockingVolume`s and shoot-through metal grates, enabled automatic pass-through sampling across closed electric doors/lifts, and embedded the same 3-entry chained `SmCycleGuard` corrupted-StaticMesh protection used by the recorder.
+- Deeply optimized recorder (`msimg32.dll`) hot paths and architecture: placed a 512-entry L1 `FName` dispatch cache ahead of `ProcessEvent`, switched doors and weapon ammo (`ClipBasedAmmo` / `RoundBasedAmmo`) to pure-memory fast paths, added per-tick readable-region caching and container reuse, moved event sorting off the game thread into the background writer (capped at 16 queued rounds), and added 10 MB log rotation.
+- Hardened proxy DLL (`msimg32.dll` / `winmm.dll`) ABI and fault isolation: switched real-module publication to atomic handles, matched exact 32-bit `__stdcall` fallback stack cleanup, eliminated `WaitForSingleObject` deadlocks under `DllMain` Loader Lock, unlocked per-thread held locks and restored the x87 FPU control word on VEH recovery, and increased bootstrap timeout to 60 seconds.
+- Hardened Replay Hub and Uploader stability: changed uploader state pruning to evict only missing or expired entries (cap 50,000) to prevent repeated re-upload thrashing on multi-server hosts, added a 30-second socket timeout in `replay_hub`, and strictly rejected non-standard `NaN` / `Infinity` JSON payloads.
+
+### Fixed
+- Fixed the recorder misclassifying wide-angle wall and floor ricochets as orange bullet penetrations.
+- Fixed solid-BSP embedded explosive props whose blocked rays caused the web player to draw an unoccluded full-room blast circle, creating a misleading visual impression of undamaged suspects inside the blast radius.
+- Fixed multiple combat and gadget inaccuracies in the recorder: FRTE enemy hand grenades misreported as grenade launchers, PVP lightstick glow lifetime double-multiplied, instant-detonating RPG/suicide vests missed, Pepper Spray cone/pitch offsets, Taser probes and `TraceFire` captured before engine resolution, big-lean fire origin missing `LWSrollrate` and camera-rotation alignment, and AI shooter aim height and dual-axis aim angles.
+- Fixed door, mission, and interaction edge cases in the recorder: `OpeningBlocked` door rattle misreported as opening, FR/FRTE pre-broken interactive doors skipped, missing bomb defuser attribution, stale briefcase flags and same-tick drop-to-pickup loss, missing Smash & Grab goal completion detection, duplicate events for same-tick registered explosive props, premature round-number increments on quick round resets, and broken same-map Single-Player restart detection.
+- Fixed ROE and faction isolation edge cases in the recorder: non-incapacitating melee and plain damage falsely raising unauthorized use of force, `SwatZombie` and friendly NPCs (`SwatPolice` / `SwatLabGuard` / `SwatLabMember`) mistakenly counted in suspect ROE or surrender/revolt, FRTE misclassifying injured teammates as hostage injuries (`hj`), and suspect-inflicted hostage injuries misattributed to SWAT.
+- Fixed web player v2 normalization dropping the door `keep_wedge` flag, as well as height offsets for select evidence, door, and floor events that caused occasional multi-story misassignment.
+- Fixed recorder path resolution when the working directory is under `%SystemRoot%`, `ServerTag` sanitization collisions when too short, JSON emitting `-0.0` or non-finite floats, and insufficient bounds checks when reading `FString` properties.
+
+---
+
 ## [2026-12-31]
 
 ### Added

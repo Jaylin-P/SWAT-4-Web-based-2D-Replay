@@ -959,6 +959,7 @@
   .s4r-app .ev-tag.revolt { background: rgba(225, 29, 72, 0.34); color: #fde047; border: 1px solid rgba(255, 77, 109, 0.82); }
   .s4r-app .ev-tag.nade { background: rgba(54, 209, 220, 0.2); color: #83ecf3; }
   .s4r-app .ev-tag.door { background: rgba(255, 165, 80, 0.2); color: #ffc085; }
+  .s4r-app .ev-tag.mover { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.48); }
   .s4r-app .ev-tag.obj { background: rgba(61, 220, 132, 0.22); color: #89f5b8; }
   .s4r-app .ev-tag.shout { background: rgba(56, 189, 248, 0.2); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.38); }
   .s4r-app .ev-tag.roe { background: rgba(255, 28, 72, 0.34); color: #ffe58f; border: 1px solid rgba(255, 70, 95, 0.8); }

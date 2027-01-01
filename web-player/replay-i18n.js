@@ -505,16 +505,17 @@
     { key: "weapons", zh: "武器与近战", en: "Weapons & Melee" },
   ];
 
-  // Labels paired strictly in the exact DOM order of the 69 SVG legend items
+  // Labels paired strictly in the exact DOM order of the 71 SVG legend items
   const LEGEND_LABELS_EN = [
     // Units & Status (25)
     "SWAT (Blue)", "SWAT (Red)", "Sniper (Sierra)", "Allied NPC", "Squad Leader",
     "VIP", "Suspect", "High-Threat (Vest/RPG/GL)", "Hostage", "Suspect Surrendered", "Hostage Compliant", "Arrested/Rescued",
     "KIA", "Incapacitated", "Unreported (incl. Downed)", "Reported", "EMT Evacuated",
     "Lean (Blue) / Peek (Purple)", "Free Look", "Officer Shout", "ROE Violation", "Reclaim / Share Gear", "Team Switch", "Join / Leave Server", "Spectator",
-    // Walls & Doors (9)
+    // Walls & Doors (11)
     "Solid Wall", "Low / Glass Cover", "Stairs / Steps", "Closed Door", "Locked Door",
     "Open / Partial Door", "Breached (Usable)", "Breached (Fixed)", "Door Detached",
+    "Electric Door / Gate", "Moving Bridge / Lift",
     // Devices & Goals (15)
     "Door Wedge", "C2 Charge", "Door/Scene Trap", "Frame-Mounted Trap", "Disarmed / Secured",
     "Triggered / Lost", "Explosive Prop", "Unsecured Evidence", "Briefcase", "Extract Zone (VIP/S&G)",
@@ -534,9 +535,10 @@
     "VIP", "嫌犯", "高危嫌犯(自爆/RPG/榴弹)", "人质", "嫌犯投降", "人质顺从", "被捕/解救",
     "阵亡", "重伤倒地", "未汇报(含倒地队友)", "已汇报", "EMT转运",
     "侧身(蓝)/侧头(紫)探出", "自由转头", "警员喊话", "违反ROE", "回收/给予/收到装备", "切换阵营", "加入/离场", "观察者",
-    // 建筑与门 (9)
+    // 建筑与门 (11)
     "实墙", "低矮/透视掩体", "楼梯/台阶", "关闭门", "上锁门",
     "打开/半开门(含开向与角度)", "破损门(可开关)", "破损门(不可互动)", "门板损毁",
+    "电动门/卷闸门", "移动桥/升降台",
     // 装置与目标 (15)
     "门楔", "C2炸药", "门板/场景陷阱(爆/A警/F闪/C阔/N核)", "门框固定陷阱", "已拆陷阱/拆弹/已收证物",
     "已引爆/损毁(陷阱/易爆/证物)", "易爆物品", "未收证物", "公文包", "撤离点(VIP绿/抢劫金)",
@@ -988,6 +990,28 @@
     }
     if (tType === "door_close") return en ? { cls: "door", tag: "Close", color: "#c9974c", text: `${a ? a + " " : ""}closed Door ${ev.door}` } : { cls: "door", tag: "关门", color: "#c9974c", text: `${a ? a + " " : ""}关闭门 ${ev.door}` };
     if (tType === "door_unlock") return en ? { cls: "door", tag: "Unlock", color: "#f5b041", text: a ? `${a} unlocked Door ${ev.door}` : `Door ${ev.door} unlocked` } : { cls: "door", tag: "开锁", color: "#f5b041", text: a ? `${a} 解锁了门 ${ev.door}` : `门 ${ev.door} 已解锁` };
+    if (tType === "door_lock") return en ? { cls: "door", tag: "Lock", color: "#ff5a5f", text: a ? `${a} locked Door ${ev.door}` : `Door ${ev.door} locked` } : { cls: "door", tag: "上锁", color: "#ff5a5f", text: a ? `${a} 锁上了门 ${ev.door}` : `门 ${ev.door} 已上锁` };
+    if (tType === "mover_open" || tType === "mover_close" || tType === "mover_move") {
+      const mk = String(ev.gadget || "slide_door");
+      const mid = ev.target || "";
+      const kindEn = mk === "gate" ? "Rolling Gate" : (mk === "elevator" ? "Elevator" : (mk === "bridge" ? "Bridge" : (mk === "hatch" ? "Hatch" : "Electric Door")));
+      const kindZh = mk === "gate" ? "卷闸门" : (mk === "elevator" ? "升降台" : (mk === "bridge" ? "移动桥" : (mk === "hatch" ? "活板门" : "电动门")));
+      if (tType === "mover_open") {
+        return en
+          ? { cls: "mover", tag: "Mech Open", color: "#38bdf8", text: `${a ? a + " opened " : ""}${kindEn} ${mid}${!a ? " opened" : ""}`.trim() }
+          : { cls: "mover", tag: mk === "gate" ? "闸门开" : (mk === "hatch" ? "活板开" : "电动门开"), color: "#38bdf8", text: a ? `${a} 开启了${kindZh} ${mid}` : `${kindZh} ${mid} 开启` };
+      }
+      if (tType === "mover_close") {
+        return en
+          ? { cls: "mover", tag: "Mech Close", color: "#0ea5e9", text: `${a ? a + " closed " : ""}${kindEn} ${mid}${!a ? " closed" : ""}`.trim() }
+          : { cls: "mover", tag: mk === "gate" ? "闸门关" : (mk === "hatch" ? "活板关" : "电动门关"), color: "#0ea5e9", text: a ? `${a} 关闭了${kindZh} ${mid}` : `${kindZh} ${mid} 关闭` };
+      }
+      const dirEn = ev.text === "up" ? "moving up" : (ev.text === "down" ? "moving down" : (ev.text === "open" ? "deployed" : (ev.text === "close" ? "retracted" : "moved")));
+      const dirZh = ev.text === "up" ? "上升" : (ev.text === "down" ? "下降" : (ev.text === "open" ? "展开" : (ev.text === "close" ? "收起" : "移动")));
+      return en
+        ? { cls: "mover", tag: kindEn, color: "#38bdf8", text: `${a ? a + " triggered " : ""}${kindEn} ${mid} (${dirEn})` }
+        : { cls: "mover", tag: kindZh, color: "#38bdf8", text: a ? `${a} 触发${kindZh} ${mid}（${dirZh}）` : `${kindZh} ${mid} ${dirZh}` };
+    }
     if (tType === "grenade_detonate") {
       if (ev.gadget === "suicide_vest") return en ? { cls: "kill", tag: "Vest Blast", color: "#ff1744", text: `${a ? a + " " : ""}detonated suicide vest!` } : { cls: "kill", tag: "自爆引爆", color: "#ff1744", text: `${a ? a + " " : ""}引爆自爆背心！` };
       if (ev.gadget === "rpg") return en ? { cls: "kill", tag: "RPG Impact", color: "#ff4500", text: `${a ? a + " " : ""}RPG rocket detonated` } : { cls: "kill", tag: "RPG命中", color: "#ff4500", text: `${a ? a + " " : ""}RPG 火箭弹引爆` };

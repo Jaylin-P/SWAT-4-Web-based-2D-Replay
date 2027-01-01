@@ -17,15 +17,15 @@ struct ScanConfig {
     float autoScanDelaySec = 1.8f;
 
     float gridStep = 12.0f;       // Horizontal BFS grid spacing in UU (~24 cm; 8.0 = ultra, 12.0 = crisp, 16.0 = fast)
-    float maxStepUp = 24.0f;      // Max stair step-up per grid step (UU; matches SWAT4 no-jump walk height)
+    float maxStepUp = 28.0f;      // Max stair step-up per grid step (UU; covers up to ~67 deg custom stairs without climbing crates)
     float maxDropDown = 44.0f;    // Max stair drop-down per grid step (UU)
     float lowRayHeight = 26.0f;   // Knee/waist walk-block probe height above floor (UU)
     float crouchEyeHeight = 80.0f;// Exact SWAT4 crouched eye height: CrouchHeight(45) + CrouchEyeHeight(35) = 80 UU
     float standEyeHeight = 112.0f;// Exact SWAT4 standing eye height: CollisionHeight(64) + BaseEyeHeight(48) = 112 UU
-    float headroomHeight = 88.0f; // Min crouched body clearance (2 * CrouchHeight = 90 UU, minus 2 UU margin)
+    float headroomHeight = 84.0f; // Min crouched body clearance (2 * CrouchHeight = 90 UU, with tight custom vent/doorway margin)
     float wallLookAhead = 200.0f; // Look-ahead distance (~2.8m) behind wall-hugging counters/stoves/trucks to verify true solid wall (UU)
     float floorLayerBin = 72.0f;  // Vertical bucket size for distinguishing stacked floors (UU)
-    float boundPadding = 260.0f;  // Padding outside seed/door AABB to avoid sprawling past outdoor BlockingVolumes
+    float boundPadding = 384.0f;  // Padding outside seed/door/mover AABB (paired with expanded gameplay seeds + outlier guard)
     int maxCells = 10000000;      // Hard upper limit on visited cells per map (configurable 10k..10M)
 
     bool showHudHint = true;

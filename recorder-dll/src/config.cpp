@@ -32,6 +32,14 @@ std::wstring GetWorkDirectory() {
     while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
         dir.pop_back();
     }
+    // Guard against Windows Service / Task Scheduler launching with CWD under %SystemRoot% (e.g. System32)
+    wchar_t winDir[MAX_PATH] = {};
+    DWORD wlen = GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (wlen > 0 && wlen < MAX_PATH && dir.size() >= wlen &&
+        _wcsnicmp(dir.c_str(), winDir, wlen) == 0 &&
+        (dir.size() == wlen || dir[wlen] == L'\\' || dir[wlen] == L'/')) {
+        return GetDllDirectory();
+    }
     return dir;
 }
 
@@ -456,7 +464,7 @@ void InitRecorderConfig() {
         cfg.instanceKey = explicitInstKey;
     } else if (!explicitServerTag.empty()) {
         std::wstring cleanTag = SanitizeKeyW(explicitServerTag);
-        if (!cleanTag.empty()) cfg.instanceKey = cleanTag;
+        if (cleanTag.size() >= 3) cfg.instanceKey = cleanTag;
     }
     if (cfg.serverTag.empty() || explicitServerTag.empty()) {
         cfg.serverTag = cfg.instanceKey;

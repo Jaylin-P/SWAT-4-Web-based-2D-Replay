@@ -96,10 +96,17 @@ class ReplayUploader:
             LOG.warning("Could not load state file %s: %s", self.state_path, exc)
 
     def _save_state(self) -> None:
-        # Keep ledger bounded to recent entries (last 5000 uploads)
-        if len(self.uploaded) > 5000:
-            items = sorted(self.uploaded.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:4000]
-            self.uploaded = dict(items)
+        # Prune only missing/expired files (prevents infinite re-upload thrashing on 12-server 30-day hosts)
+        if len(self.uploaded) > 4000:
+            now_ts = time.time()
+            cutoff = now_ts - (self.max_age_sec + 86400)
+            self.uploaded = {
+                k: v for k, v in self.uploaded.items()
+                if (v.get("ts", 0) >= cutoff) and os.path.exists(k)
+            }
+            if len(self.uploaded) > 50000:
+                items = sorted(self.uploaded.items(), key=lambda kv: kv[1].get("ts", 0), reverse=True)[:45000]
+                self.uploaded = dict(items)
         tmp = self.state_path.with_suffix(".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps({"uploaded": self.uploaded}, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -317,7 +324,7 @@ def _set_console_title(title: str) -> None:
 def _pause_if_interactive_frozen() -> None:
     if getattr(sys, "frozen", False) and sys.stdin and sys.stdin.isatty():
         try:
-            input("\nPress Enter to exit...")
+            input("\n按回车键关闭窗口 (Press Enter to exit)...")
         except EOFError:
             pass
 
@@ -343,7 +350,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         cfg_path = _resolve_uploader_config(args.config)
         if not cfg_path:
-            LOG.error("Config file not found: %s (place config.uploader.json next to replay_uploader.py or pass --config)",
+            LOG.error("未找到配置文件 (Config file not found): %s（请将 config.uploader.json 放在程序同目录）",
                       _app_dir() / args.config)
             _pause_if_interactive_frozen()
             return 2
@@ -367,9 +374,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if wp.is_dir():
                 valid_dirs += 1
             else:
-                LOG.warning("Watch directory not found yet: %s", wp)
+                LOG.warning("监听目录暂不存在 (Watch dir not found yet): %s", wp)
         if not watch_dirs or valid_dirs == 0:
-            LOG.warning("No existing watch_dirs found! Edit %s to point to your server Replays directory (it will also be created automatically after the first recorded round).", cfg_path)
+            LOG.warning("当前尚无存在的 watch_dirs 目录！请编辑 %s 填写游戏服真实的 Replays 路径（首次开服录下第一局后也会自动创建）。", cfg_path)
 
         uploader = ReplayUploader(cfg)
         if args.once:

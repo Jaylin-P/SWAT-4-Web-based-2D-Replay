@@ -33,7 +33,7 @@ void __cdecl EnsureRealWinmmLoaded();
 
 namespace {
 
-HMODULE g_realWinmm = nullptr;
+std::atomic<HMODULE> g_realWinmm{nullptr};
 WinLock g_winmmLock;
 bool g_isClientProcess = true;
 DWORD g_mainThreadId = 0;
@@ -213,25 +213,26 @@ void UnregisterDllLoadWatcher() {
 } // namespace
 
 extern "C" void __cdecl EnsureRealWinmmLoaded() {
-    if (g_realWinmm) return;
+    if (g_realWinmm.load(std::memory_order_acquire)) return;
     WinLockGuard lk(g_winmmLock);
-    if (g_realWinmm) return;
+    if (g_realWinmm.load(std::memory_order_relaxed)) return;
 
     wchar_t sysDir[MAX_PATH] = {};
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring sysPath = std::wstring(sysDir) + L"\\winmm.dll";
-    g_realWinmm = LoadLibraryW(sysPath.c_str());
-    if (!g_realWinmm) return;
+    HMODULE mod = LoadLibraryW(sysPath.c_str());
+    if (!mod) return;
 
-    g_fn_timeGetTime = ResolveRealModuleExport(g_realWinmm, "timeGetTime");
+    g_fn_timeGetTime = ResolveRealModuleExport(mod, "timeGetTime");
 
 #define WINMM_EXPORT_ORD(ord) \
-    g_fn_Ord_##ord = ResolveRealModuleExportByOrdinal(g_realWinmm, static_cast<uint16_t>(ord));
+    g_fn_Ord_##ord = ResolveRealModuleExportByOrdinal(mod, static_cast<uint16_t>(ord));
 #define WINMM_EXPORT_NAMED(name) \
-    g_fn_##name = ResolveRealModuleExport(g_realWinmm, #name);
+    g_fn_##name = ResolveRealModuleExport(mod, #name);
 #include "winmm_exports.inc"
 #undef WINMM_EXPORT_ORD
 #undef WINMM_EXPORT_NAMED
+    g_realWinmm.store(mod, std::memory_order_release);
 }
 
 using FnTimeGetTime = DWORD (WINAPI*)();

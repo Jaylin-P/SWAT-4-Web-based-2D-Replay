@@ -6,7 +6,7 @@
 (function (global) {
   "use strict";
 
-  const PLAYER_MARKUP = "<div class=\"s4r-topbar\">\n    <div class=\"s4r-brand\">\n      <span id=\"s4rTitleText\">SWAT4 2D Tactical Replay</span><span class=\"s4r-beta-pill\" id=\"s4rBetaBadge\">PUBLIC BETA</span>\n      <span class=\"badge\" id=\"mapBadge\">加载中...</span>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn active\" id=\"btnTrails\" title=\"显示玩家移动轨迹尾迹\">轨迹尾迹</button>\n      <button class=\"btn active\" id=\"btnFov\" title=\"显示玩家视线扇形光锥\">视线扇形</button>\n      <button class=\"btn active\" id=\"btnLabels\" title=\"显示玩家名字与装备\">单位标签</button>\n      <button class=\"btn\" id=\"btnSplit\" title=\"并排展示全部楼层\">全层并排</button>\n      <div class=\"sep\"></div>\n      <button class=\"btn\" id=\"btnResetView\">Reset View</button>\n      <button class=\"btn\" id=\"btnMatches\" style=\"display:none\">Matches</button>\n      <button class=\"btn\" id=\"btnShare\" style=\"display:none\">Share</button>\n      <button class=\"btn accent\" id=\"btnLoadFiles\">Import Local</button>\n      <button class=\"btn\" id=\"btnFullscreen\">Fullscreen</button>\n      <div class=\"s4r-lang-switch\" id=\"s4rLangSwitch\" role=\"group\" aria-label=\"Language\">\n        <button class=\"s4r-lang-btn\" type=\"button\" data-lang=\"en\">EN</button>\n        <button class=\"s4r-lang-btn\" type=\"button\" data-lang=\"zh\">中文</button>\n      </div>\n      <input type=\"file\" id=\"fileInput\" multiple accept=\".json,.svg,.gz,.s4rep\" />\n    </div>\n  </div>\n\n  <div class=\"workspace\">\n        <aside class=\"s4r-hub-drawer\" id=\"s4rHubDrawer\" aria-label=\"Server Match Archive\">\n      <div class=\"s4r-hub-hdr\">\n        <div class=\"s4r-hub-title\"><span id=\"s4rHubTitle\">Server Match Archive</span></div>\n        <div style=\"display:flex;gap:5px;align-items:center\">\n          <button class=\"btn\" id=\"s4rHubRefresh\" type=\"button\" style=\"padding:3px 7px;font-size:11px\">Refresh</button>\n          <button class=\"btn\" id=\"s4rHubClose\" type=\"button\" style=\"padding:3px 7px;font-size:11px\">×</button>\n        </div>\n      </div>\n      <div class=\"s4r-hub-filters\">\n        <div class=\"s4r-hub-filter-row\">\n          <select class=\"s4r-hub-select\" id=\"s4rHubServer\"><option value=\"\">All Servers</option></select>\n          <select class=\"s4r-hub-select\" id=\"s4rHubMode\"><option value=\"\">All Modes</option></select>\n        </div>\n        <input class=\"s4r-hub-input\" id=\"s4rHubSearch\" type=\"search\" placeholder=\"Search map or player...\" />\n      </div>\n      <div class=\"s4r-hub-meta\">\n        <span id=\"s4rHubCount\">0 matches</span>\n        <span id=\"s4rHubRetain\">30-day archive</span>\n      </div>\n      <div class=\"s4r-hub-list\" id=\"s4rHubList\"></div>\n      <div class=\"s4r-hub-foot\">\n        <span id=\"s4rHubDropCta\">Local Playback: Drag &amp; drop .replay.json(.gz) anywhere</span>\n      </div>\n    </aside>\n    <div class=\"stage-wrap\" id=\"stageWrap\">\n      <canvas id=\"radarCanvas\"></canvas>\n      <div class=\"hud-float-tl\">\n        <div class=\"floor-bar\" id=\"floorBar\"></div>\n        <div class=\"info-chip\" id=\"coordChip\">World: X=0, Y=0 | 点击单位选中 · 拖拽平移 · 滚轮缩放 · 可直接拖入 .replay.json(.gz) 或 .scan.json</div>\n      </div>\n      <div class=\"track-lock-banner\" id=\"trackLockBanner\">\n        <span id=\"trackLockLabel\">🔒 已锁定追踪</span>\n        <button class=\"track-lock-btn\" id=\"trackLockCancelBtn\" type=\"button\">取消追踪</button>\n      </div>\n      <div class=\"import-banner\" id=\"importBanner\">\n        <span id=\"importBannerText\"></span>\n        <button class=\"import-banner-close\" id=\"importBannerClose\" type=\"button\" title=\"关闭提示\">×</button>\n      </div>\n      <div class=\"hud-float-tr-stack\">\n        <div class=\"hud-float-tr\" id=\"objHud\">\n          <div class=\"obj-hdr\"><span id=\"objHdrTitle\">Mission Objectives</span><span id=\"objProgress\">0/0</span></div>\n          <div id=\"objList\"></div>\n        </div>\n        <div class=\"unit-inspector\" id=\"unitInspector\"></div>\n      </div>\n      <div class=\"hud-float-bl\" id=\"legendBox\">\n        <div class=\"legend-hdr\" id=\"legendHeader\" title=\"点击折叠或展开图例\">\n          <span id=\"legendHdrTitle\">Legend</span>\n          <span class=\"legend-toggle\" id=\"legendToggle\">▾ 收起</span>\n        </div>\n        <div class=\"legend-body\">\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">单位与状态</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">SWAT(蓝队)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#ff6b3d\" stroke=\"#f0f7ff\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">SWAT(红队)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.4\" fill=\"rgba(16,185,129,0.22)\" stroke=\"#34d399\" stroke-width=\"1.4\"/><line x1=\"9\" y1=\"1.2\" x2=\"9\" y2=\"4.2\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"9\" y1=\"9.8\" x2=\"9\" y2=\"12.8\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"3.2\" y1=\"7\" x2=\"6.2\" y2=\"7\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"11.8\" y1=\"7\" x2=\"14.8\" y2=\"7\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">狙击手(Sierra)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#0ea5e9\" stroke=\"#e0f2fe\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">友方NPC</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"8.2\" r=\"3.6\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><text x=\"9\" y=\"5.5\" text-anchor=\"middle\" font-size=\"6.8\" font-weight=\"bold\" fill=\"#ffd43b\">★</text></svg><span class=\"legend-lbl\">小队队长</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.6\" fill=\"#3b9eff\" stroke=\"#ffd43b\" stroke-width=\"1.8\"/></svg><span class=\"legend-lbl\">VIP</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#e63946\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">嫌犯</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#e63946\" stroke=\"#ff1744\" stroke-width=\"1.6\"/><circle cx=\"9\" cy=\"7\" r=\"6.3\" fill=\"none\" stroke=\"#ff5722\" stroke-width=\"1\" stroke-dasharray=\"2,1.5\"/></svg><span class=\"legend-lbl\">高危嫌犯(自爆/RPG/榴弹)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#2dd4bf\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">人质</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"8\" cy=\"7.5\" r=\"3.6\" fill=\"#e63946\" stroke=\"#0b1119\" stroke-width=\"1\"/><circle cx=\"8\" cy=\"7.5\" r=\"5.3\" fill=\"none\" stroke=\"#facc15\" stroke-width=\"1.2\" stroke-dasharray=\"2.1,1.3\"/><circle cx=\"13.2\" cy=\"3.6\" r=\"3.1\" fill=\"#ca8a04\" stroke=\"#fef08a\" stroke-width=\"0.9\"/><text id=\"legIcoSurrender\" x=\"13.2\" y=\"5.1\" text-anchor=\"middle\" font-size=\"4.6\" font-weight=\"bold\" fill=\"#ffffff\">S</text></svg><span class=\"legend-lbl\">嫌犯投降</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"3.6\" fill=\"#2dd4bf\" stroke=\"#0b1119\" stroke-width=\"1\"/><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"none\" stroke=\"#6ee7b7\" stroke-width=\"1.25\" stroke-dasharray=\"2.1,1.3\"/></svg><span class=\"legend-lbl\">人质顺从</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#b5852a\" stroke=\"#ffe29a\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">被捕/解救</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#101824\" stroke=\"#3b9eff\" stroke-width=\"1.4\"/><circle cx=\"9\" cy=\"6.1\" r=\"2.5\" fill=\"#e2ecf8\"/><rect x=\"7.5\" y=\"7.9\" width=\"3\" height=\"1.8\" rx=\"0.4\" fill=\"#e2ecf8\"/><circle cx=\"8.1\" cy=\"6.0\" r=\"0.65\" fill=\"#101824\"/><circle cx=\"9.9\" cy=\"6.0\" r=\"0.65\" fill=\"#101824\"/></svg><span class=\"legend-lbl\">阵亡</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(245,158,11,0.3)\" stroke=\"#fbbf24\" stroke-width=\"1.4\"/><line x1=\"9\" y1=\"4\" x2=\"9\" y2=\"10\" stroke=\"#fef08a\" stroke-width=\"1.9\"/><line x1=\"6\" y1=\"7\" x2=\"12\" y2=\"7\" stroke=\"#fef08a\" stroke-width=\"1.9\"/></svg><span class=\"legend-lbl\">重伤倒地</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#f59e0b\" stroke=\"#0b1119\" stroke-width=\"1.2\"/><text x=\"9\" y=\"10\" text-anchor=\"middle\" font-size=\"8.5\" font-weight=\"bold\" fill=\"#0b1119\">!</text></svg><span class=\"legend-lbl\">未汇报(含倒地队友)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#22c55e\" stroke=\"#0b1119\" stroke-width=\"1.2\"/><text x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"8\" font-weight=\"bold\" fill=\"#ffffff\">✓</text></svg><span class=\"legend-lbl\">已汇报</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(2,132,199,0.28)\" stroke=\"#38bdf8\" stroke-width=\"1.2\" stroke-dasharray=\"2.2,1.4\"/><text x=\"9\" y=\"9.1\" text-anchor=\"middle\" font-size=\"5.2\" font-weight=\"bold\" fill=\"#e0f2fe\">EMT</text></svg><span class=\"legend-lbl\">EMT转运</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"4.5\" cy=\"9\" r=\"2.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.1\" stroke-dasharray=\"1.8,1.2\"/><line x1=\"6.5\" y1=\"8.2\" x2=\"10.5\" y2=\"6.2\" stroke=\"#c084fc\" stroke-width=\"1.3\"/><circle cx=\"12.5\" cy=\"5.5\" r=\"3.4\" fill=\"#3b9eff\" stroke=\"#7dd3fc\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">侧身(蓝)/侧头(紫)探出</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"8\" cy=\"7.5\" r=\"3.5\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><path d=\"M11,5.2 A5.2,5.2 0 0,1 13.5,9.5\" fill=\"none\" stroke=\"#2dd4bf\" stroke-width=\"1.4\" stroke-dasharray=\"2,1.2\"/><circle cx=\"13.5\" cy=\"9.5\" r=\"1.4\" fill=\"#5eead4\"/></svg><span class=\"legend-lbl\">自由转头</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"5.2\" cy=\"7\" r=\"3.2\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><path d=\"M9.6,4.4 A4.6,4.6 0 0,1 9.6,9.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.4\" stroke-linecap=\"round\"/><path d=\"M12.2,2.8 A7.2,7.2 0 0,1 12.2,11.2\" fill=\"none\" stroke=\"#7dd3fc\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">警员喊话</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,1.5 16,12.5 2,12.5\" fill=\"rgba(255,28,72,0.36)\" stroke=\"#fbbf24\" stroke-width=\"1.4\"/><text x=\"9\" y=\"11\" text-anchor=\"middle\" font-size=\"7.8\" font-weight=\"bold\" fill=\"#fff5d6\">!</text></svg><span class=\"legend-lbl\">违反ROE</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"1.5\" y=\"2.2\" width=\"15\" height=\"9.6\" rx=\"2\" fill=\"rgba(12,74,110,0.88)\" stroke=\"#38bdf8\" stroke-width=\"1.2\"/><path d=\"M4.6,5.6 L12.8,5.6 M10.6,3.8 L12.8,5.6 L10.6,7.4\" fill=\"none\" stroke=\"#34d399\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M13.4,9.2 L5.2,9.2 M7.4,7.4 L5.2,9.2 L7.4,11.0\" fill=\"none\" stroke=\"#fbbf24\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">回收/给予/收到装备</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"1.5\" y=\"2.2\" width=\"15\" height=\"9.6\" rx=\"2\" fill=\"rgba(76,29,149,0.9)\" stroke=\"#c084fc\" stroke-width=\"1.2\"/><path d=\"M4.4,5.4 L13.2,5.4 M11.0,3.7 L13.2,5.4 L11.0,7.1\" fill=\"none\" stroke=\"#60a5fa\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M13.6,8.8 L4.8,8.8 M7.0,7.1 L4.8,8.8 L7.0,10.5\" fill=\"none\" stroke=\"#fb7185\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">切换阵营</span></span>\n            <span class=\"legend-item\"><svg class=\"lg-svg\" width=\"18\" height=\"14\" viewBox=\"0 0 18 14\"><rect x=\"2.4\" y=\"1.8\" width=\"13.2\" height=\"10.4\" rx=\"2.4\" fill=\"rgba(15, 23, 42, 0.9)\" stroke=\"#94a3b8\" stroke-width=\"1.1\"/><path d=\"M4.4,5.4 L10.2,5.4 M8.2,3.8 L10.2,5.4 L8.2,7.0\" fill=\"none\" stroke=\"#2dd4bf\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M7.8,8.8 L13.6,8.8 M11.6,7.2 L13.6,8.8 L11.6,10.4\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">加入/离场</span></span>\n            <span class=\"legend-item\"><svg class=\"lg-svg\" width=\"18\" height=\"14\" viewBox=\"0 0 18 14\"><path d=\"M2.4,7 Q9,1.8 15.6,7 Q9,12.2 2.4,7 Z\" fill=\"rgba(139, 92, 246, 0.24)\" stroke=\"#a78bfa\" stroke-width=\"1.25\"/><circle cx=\"9\" cy=\"7\" r=\"2.1\" fill=\"#e2e8f0\"/></svg><span class=\"legend-lbl\">观察者</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">建筑与门</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#dce9f8\" stroke-width=\"2.6\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">实墙</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#6e92b5\" stroke-width=\"1.8\" stroke-dasharray=\"3.5,2.2\"/></svg><span class=\"legend-lbl\">低矮/透视掩体</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2\" y=\"2\" width=\"14\" height=\"10\" rx=\"1.5\" fill=\"#23364d\" stroke=\"#487099\" stroke-width=\"1\"/><line x1=\"4\" y1=\"12\" x2=\"10\" y2=\"2\" stroke=\"#3b5e82\" stroke-width=\"1.6\"/><line x1=\"9\" y1=\"12\" x2=\"15\" y2=\"2\" stroke=\"#3b5e82\" stroke-width=\"1.6\"/></svg><span class=\"legend-lbl\">楼梯/台阶</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"3\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#f5b041\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><circle cx=\"3\" cy=\"7\" r=\"2\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">关闭门</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"3\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#f5b041\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><line x1=\"7\" y1=\"7\" x2=\"11\" y2=\"7\" stroke=\"#ff5a5f\" stroke-width=\"3.2\" stroke-linecap=\"round\"/><circle cx=\"3\" cy=\"7\" r=\"1.9\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">上锁门</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M14,11 A10,10 0 0,0 4,2\" fill=\"none\" stroke=\"#f5b041\" stroke-width=\"1.1\" stroke-dasharray=\"2.5,2\" opacity=\"0.7\"/><line x1=\"4\" y1=\"11\" x2=\"4\" y2=\"2\" stroke=\"#f5b041\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><circle cx=\"4\" cy=\"11\" r=\"1.9\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">打开/半开门(含开向与角度)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M14,11 A10,10 0 0,0 4,2\" fill=\"none\" stroke=\"#ff7b54\" stroke-width=\"1.1\" stroke-dasharray=\"2.5,2\" opacity=\"0.75\"/><line x1=\"4\" y1=\"11\" x2=\"4\" y2=\"2\" stroke=\"#ff7b54\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"4\" cy=\"11\" r=\"1.9\" fill=\"#ffb899\"/></svg><span class=\"legend-lbl\">破损门(可开关)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"4.5\" y1=\"11\" x2=\"4.5\" y2=\"2\" stroke=\"#e05a47\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><circle cx=\"4.5\" cy=\"11\" r=\"2.2\" fill=\"#e05a47\" stroke=\"#0b1119\" stroke-width=\"0.6\"/><line x1=\"3.0\" y1=\"9.5\" x2=\"6.0\" y2=\"12.5\" stroke=\"#fde2e2\" stroke-width=\"1.2\" stroke-linecap=\"round\"/><line x1=\"6.0\" y1=\"9.5\" x2=\"3.0\" y2=\"12.5\" stroke=\"#fde2e2\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">破损门(不可互动)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"3\" cy=\"7\" r=\"1.7\" fill=\"#ff7b54\"/><circle cx=\"15\" cy=\"7\" r=\"1.7\" fill=\"#ff7b54\"/><line x1=\"5\" y1=\"9.5\" x2=\"8.2\" y2=\"4.2\" stroke=\"#ff5a5f\" stroke-width=\"2\" stroke-linecap=\"round\"/><line x1=\"10.2\" y1=\"9.8\" x2=\"13.2\" y2=\"4.5\" stroke=\"#ff5a5f\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-dasharray=\"2.4,1.6\"/></svg><span class=\"legend-lbl\">门板损毁</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">装置与目标</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,2 15,12 3,12\" fill=\"#ffd43b\" stroke=\"#0b1119\" stroke-width=\"1\"/></svg><span class=\"legend-lbl\">门楔</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"4.5\" y=\"2.5\" width=\"9\" height=\"9\" fill=\"#ff4d4f\" stroke=\"#ffe2e2\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">C2炸药</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,1.5 15.5,7 9,12.5 2.5,7\" fill=\"rgba(255,58,68,0.38)\" stroke=\"#ff5a5f\" stroke-width=\"1.4\"/><text x=\"9\" y=\"9.5\" text-anchor=\"middle\" font-size=\"7\" font-weight=\"bold\" fill=\"#ffffff\">!</text></svg><span class=\"legend-lbl\">门板/场景陷阱(!爆/A警/F闪/C阔/N核)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.2\" y=\"1.2\" width=\"13.6\" height=\"11.6\" fill=\"none\" stroke=\"rgba(226,238,255,0.72)\" stroke-width=\"1\" stroke-dasharray=\"2.4,1.6\"/><polygon points=\"9,2.2 14.2,7 9,11.8 3.8,7\" fill=\"rgba(255,58,68,0.36)\" stroke=\"#ff5a5f\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">门框固定陷阱</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(61,220,132,0.18)\" stroke=\"rgba(61,220,132,0.8)\" stroke-width=\"1.3\"/><text x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"8\" font-weight=\"bold\" fill=\"#7ff0b0\">✓</text></svg><span class=\"legend-lbl\">已拆陷阱/拆弹/已收证物</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"4.5\" y1=\"2.5\" x2=\"13.5\" y2=\"11.5\" stroke=\"#ff5a5f\" stroke-width=\"1.9\" stroke-linecap=\"round\"/><line x1=\"13.5\" y1=\"2.5\" x2=\"4.5\" y2=\"11.5\" stroke=\"#ff7b3b\" stroke-width=\"1.9\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">已引爆/损毁(陷阱/易爆/证物)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"5\" y=\"3\" width=\"8\" height=\"9\" rx=\"2\" fill=\"rgba(255,112,48,0.35)\" stroke=\"#ff7b3b\" stroke-width=\"1.3\"/><line x1=\"7\" y1=\"2\" x2=\"11\" y2=\"2\" stroke=\"#ffd43b\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">易爆物品</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"3.5\" y=\"2.2\" width=\"11\" height=\"10\" rx=\"2\" fill=\"rgba(192,132,252,0.3)\" stroke=\"#d8b4fe\" stroke-width=\"1.3\"/><text id=\"legIcoEv\" x=\"9\" y=\"9.6\" text-anchor=\"middle\" font-size=\"6.2\" font-weight=\"bold\" fill=\"#f5e6ff\">EV</text></svg><span class=\"legend-lbl\">未收证物</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"3\" y=\"3.5\" width=\"12\" height=\"8.5\" rx=\"1.5\" fill=\"rgba(251,191,36,0.35)\" stroke=\"#fbbf24\" stroke-width=\"1.3\"/><path d=\"M6.5,3.5 L6.5,1.8 L11.5,1.8 L11.5,3.5\" fill=\"none\" stroke=\"#fde68a\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">公文包</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M9,1.5 A5.5,5.5 0 0,0 9,12.5\" fill=\"rgba(52,211,153,0.22)\" stroke=\"#34d399\" stroke-width=\"1.3\" stroke-dasharray=\"2.4,1.3\"/><path d=\"M9,1.5 A5.5,5.5 0 0,1 9,12.5\" fill=\"rgba(251,191,36,0.22)\" stroke=\"#fbbf24\" stroke-width=\"1.3\" stroke-dasharray=\"2.4,1.3\"/><text id=\"legIcoExtract\" x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"6.4\" font-weight=\"bold\" fill=\"#e6fff2\">EX</text></svg><span class=\"legend-lbl\">撤离点(VIP绿/抢劫金)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(255,59,48,0.28)\" stroke=\"#ff5a5f\" stroke-width=\"1.4\"/><text x=\"9\" y=\"10\" text-anchor=\"middle\" font-size=\"7.5\" font-weight=\"bold\" fill=\"#ffe0e0\">B</text></svg><span class=\"legend-lbl\">炸弹目标</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"6.2\" cy=\"7\" r=\"4.6\" fill=\"none\" stroke=\"#ff2a55\" stroke-width=\"1.3\" stroke-dasharray=\"2.2,1.4\"/><circle cx=\"6.2\" cy=\"7\" r=\"2.3\" fill=\"rgba(255,42,85,0.4)\" stroke=\"#ff6b81\" stroke-width=\"0.9\"/><line x1=\"10.8\" y1=\"7\" x2=\"12.6\" y2=\"7\" stroke=\"#ff4d6d\" stroke-width=\"1\" stroke-dasharray=\"1.5,1\"/><rect x=\"12.6\" y=\"4.2\" width=\"4.4\" height=\"5.6\" rx=\"1\" fill=\"rgba(61,220,132,0.25)\" stroke=\"#3ddc84\" stroke-width=\"1.1\"/></svg><span class=\"legend-lbl\">激光安保(红未解/绿已解)与开关</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.5\" y=\"2.2\" width=\"13\" height=\"9.6\" fill=\"rgba(255,112,48,0.22)\" stroke=\"#ff8038\" stroke-width=\"1.3\" stroke-dasharray=\"2.6,1.4\"/><line x1=\"2.5\" y1=\"2.2\" x2=\"15.5\" y2=\"11.8\" stroke=\"#ff944d\" stroke-width=\"1\"/><line x1=\"15.5\" y1=\"2.2\" x2=\"2.5\" y2=\"11.8\" stroke=\"#ff944d\" stroke-width=\"1\"/></svg><span class=\"legend-lbl\">阔剑触发区</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"none\" stroke=\"rgba(255,255,255,0.2)\" stroke-width=\"2\"/><path d=\"M9,2.2 A4.8,4.8 0 1,1 4.4,8.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"2\"/></svg><span class=\"legend-lbl\">交互进度环(撬锁/C2/门楔/逮捕)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"none\" stroke=\"rgba(255,255,255,0.2)\" stroke-width=\"2\"/><path d=\"M9,2.2 A4.8,4.8 0 1,1 4.4,8.6\" fill=\"none\" stroke=\"#3ddc84\" stroke-width=\"2\"/></svg><span class=\"legend-lbl\">治疗/拆陷阱/拆弹进度环</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">道具与爆炸</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(166,240,255,0.28)\" stroke=\"#a6f0ff\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">闪光/九连闪</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(82,227,154,0.26)\" stroke=\"#52e39a\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">催泪瓦斯</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(180,196,214,0.32)\" stroke=\"#cbd5e1\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">烟雾弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(255,112,67,0.26)\" stroke=\"#ff7043\" stroke-width=\"1.4\" stroke-dasharray=\"2.5,1.5\"/></svg><span class=\"legend-lbl\">震撼弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M3,7 L15,1.8 A13,13 0 0,1 15,12.2 Z\" fill=\"rgba(255,165,50,0.24)\" stroke=\"#ffb946\" stroke-width=\"1.1\" stroke-dasharray=\"2.4,1.4\"/><path d=\"M3,7 L10,4.2 A7,7 0 0,1 10,9.8 Z\" fill=\"rgba(255,65,55,0.45)\" stroke=\"#ff5f55\" stroke-width=\"1.1\"/></svg><span class=\"legend-lbl\">C2破门范围(致伤/震晕)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(255,20,60,0.34)\" stroke=\"#ff1744\" stroke-width=\"1.6\"/><circle cx=\"9\" cy=\"7\" r=\"2.3\" fill=\"#ffd6df\" stroke=\"#ff1744\" stroke-width=\"0.9\"/></svg><span class=\"legend-lbl\">自爆背心引爆</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"rgba(255,78,38,0.34)\" stroke=\"#ff5722\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">RPG/破片/陷阱/易爆</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M1.8,7 L10.2,3.2 L10.2,10.8 Z\" fill=\"rgba(255,167,38,0.35)\" stroke=\"#ffa726\" stroke-width=\"1.1\"/><circle cx=\"14\" cy=\"7\" r=\"3.2\" fill=\"rgba(255,145,0,0.34)\" stroke=\"#ffb74d\" stroke-width=\"1.15\" stroke-dasharray=\"2.2,1.3\"/><circle cx=\"14\" cy=\"7\" r=\"1.1\" fill=\"#ffe096\"/></svg><span class=\"legend-lbl\">胡椒喷雾(扇)/胡椒球持续气雾</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.5\" fill=\"none\" stroke=\"#ffd43b\" stroke-width=\"1.2\" opacity=\"0.6\"/><circle cx=\"9\" cy=\"7\" r=\"3.0\" fill=\"none\" stroke=\"#ffd43b\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">警报触发波</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(250,204,21,0.34)\" stroke=\"#facc15\" stroke-width=\"1.4\"/><circle cx=\"9\" cy=\"7\" r=\"2.7\" fill=\"none\" stroke=\"#d8b4fe\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">豆袋/橡胶弹受控</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(255,145,0,0.34)\" stroke=\"#ff9100\" stroke-width=\"1.4\" stroke-dasharray=\"2.4,1.3\"/><circle cx=\"9\" cy=\"7\" r=\"2.6\" fill=\"#ffa726\"/></svg><span class=\"legend-lbl\">胡椒喷雾/胡椒弹受控</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(163,230,53,0.28)\"/><rect x=\"5.5\" y=\"5.8\" width=\"7\" height=\"2.4\" fill=\"#bef264\"/></svg><span class=\"legend-lbl\">荧光棒</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">武器与近战</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#ffe066\" stroke-width=\"1.8\"/><circle cx=\"15\" cy=\"7\" r=\"1.6\" fill=\"#ffeb8c\"/></svg><span class=\"legend-lbl\">枪械弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#ffa848\" stroke-width=\"1.7\"/><polygon points=\"9,4 12,7 9,10 6,7\" fill=\"#ffa038\"/></svg><span class=\"legend-lbl\">穿射弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"2,10 9,4 16,9\" fill=\"none\" stroke=\"#6eeeff\" stroke-width=\"1.6\" stroke-dasharray=\"3,1.5\"/><circle cx=\"9\" cy=\"4\" r=\"1.8\" fill=\"#e0fcff\"/></svg><span class=\"legend-lbl\">跳弹反弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"13\" y2=\"7\" stroke=\"#34d399\" stroke-width=\"2.2\"/><line x1=\"2\" y1=\"7\" x2=\"13\" y2=\"7\" stroke=\"#ecfdf5\" stroke-width=\"0.9\"/><circle cx=\"13.5\" cy=\"7\" r=\"2.6\" fill=\"none\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">狙击弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M2,10 Q8,2 15,6\" fill=\"none\" stroke=\"#6ee7ff\" stroke-width=\"1.6\" stroke-dasharray=\"2.8,1.5\"/><path d=\"M2,11 Q9,5 15,9\" fill=\"none\" stroke=\"#d8b4fe\" stroke-width=\"1.4\" stroke-dasharray=\"2.4,1.4\"/><line x1=\"2\" y1=\"12\" x2=\"15\" y2=\"12\" stroke=\"#ff5722\" stroke-width=\"2.0\"/></svg><span class=\"legend-lbl\">榴弹/三联弹/RPG弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"1.8,8.2 5.8,4.6 9.6,9.8 14.5,5.5\" fill=\"none\" stroke=\"#4df0ff\" stroke-width=\"1.5\"/><circle cx=\"14.5\" cy=\"5.5\" r=\"2.3\" fill=\"none\" stroke=\"#4df0ff\" stroke-width=\"0.9\" opacity=\"0.85\"/><circle cx=\"14.5\" cy=\"5.5\" r=\"1.15\" fill=\"#d7fdff\"/></svg><span class=\"legend-lbl\">电击枪</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"2,8 6.5,4.5 10.5,9.5 14,6\" fill=\"none\" stroke=\"#38f9ff\" stroke-width=\"1.6\"/><circle cx=\"13.5\" cy=\"7\" r=\"3.4\" fill=\"none\" stroke=\"#a78bfa\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">近战电击</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"11\" y2=\"7\" stroke=\"#fb7185\" stroke-width=\"1.7\" stroke-dasharray=\"3,1.5\"/><circle cx=\"13\" cy=\"7\" r=\"3.4\" fill=\"rgba(251,113,133,0.22)\" stroke=\"#fb7185\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">近战攻击</span></span>\n          </div>\n        </div>\n      </div>\n      <div class=\"drop-overlay\" id=\"dropOverlay\">\n        <div id=\"dropTitleText\">Drop replay or blueprint files to import</div>\n        <div id=\"dropSubText\" style=\"font-size:13px;color:#8bb0d6;font-weight:400\">Supports *.replay.json / *.replay.json.gz / *.s4rep (100% client-side, never uploaded)</div>\n      </div>\n    </div>\n\n    <aside class=\"sidebar\" id=\"sidebar\" data-mob-tab=\"units\">\n      <div class=\"side-mob-bar\" id=\"sideMobBar\" role=\"tablist\" aria-label=\"Sidebar Tabs\">\n        <button class=\"side-mob-tab active\" id=\"mobTabUnits\" type=\"button\" role=\"tab\" aria-selected=\"true\" data-tab=\"units\"><span id=\"mobTabUnitsLabel\">单位状态</span><span class=\"side-mob-badge\" id=\"mobUnitsBadge\">—</span></button>\n        <button class=\"side-mob-tab\" id=\"mobTabFeed\" type=\"button\" role=\"tab\" aria-selected=\"false\" data-tab=\"feed\"><span id=\"mobTabFeedLabel\">战术事件流</span><span class=\"side-mob-badge\" id=\"mobFeedBadge\">0</span></button>\n        <button class=\"side-mob-toggle\" id=\"mobSideToggle\" type=\"button\" title=\"收起底栏\">▾</button>\n      </div>\n      <div class=\"side-section\" id=\"rosterSection\">\n        <div class=\"side-title\" id=\"rosterHeader\" title=\"点击折叠或展开玩家列表\">\n          <span class=\"side-title-left\"><span class=\"collapse-arrow\" id=\"rosterArrow\">▾</span><span id=\"rosterTitleText\">Units &amp; Status</span></span>\n          <span id=\"aliveSummary\" style=\"font-family:Consolas,monospace;color:#b9d4f2\">4v4</span>\n        </div>\n        <div class=\"coop-status-bar\" id=\"coopStatusBar\"></div>\n        <div class=\"roster\" id=\"roster\"></div>\n      </div>\n      <div class=\"side-splitter\" id=\"sideSplitter\" role=\"separator\" aria-orientation=\"horizontal\" title=\"Drag to resize\"></div>\n      <div class=\"feed-wrap\" id=\"feedSection\">\n        <div class=\"side-title\" id=\"feedHeader\" title=\"点击折叠或展开战术事件流\">\n          <span class=\"side-title-left\"><span class=\"collapse-arrow\" id=\"feedArrow\">▾</span><span id=\"feedTitleText\">Tactical Event Feed</span></span>\n          <span class=\"feed-hdr-right\"><button class=\"feed-auto-pill\" id=\"feedAutoBadge\" type=\"button\" style=\"display:none\"></button><span id=\"evCount\" style=\"font-family:Consolas,monospace\">0</span></span>\n        </div>\n        <div class=\"feed-mob-status\" id=\"feedMobStatus\"><button class=\"feed-auto-pill\" id=\"feedMobAutoBadge\" type=\"button\"></button></div>\n        <div class=\"feed-list\" id=\"feedList\"></div>\n      </div>\n    </aside>\n  </div>\n\n  <div class=\"controls\">\n    <div class=\"timeline-row\">\n      <div class=\"timeline-track\" id=\"timelineTrack\">\n        <div class=\"timeline-progress\" id=\"timelineProgress\" style=\"width:0%\"></div>\n        <div class=\"timeline-markers\" id=\"timelineMarkers\"></div>\n      </div>\n    </div>\n    <div class=\"ctrl-row\">\n      <div class=\"ctrl-left\">\n        <button class=\"btn active\" id=\"btnPlay\" style=\"min-width:74px;justify-content:center\">暂停</button>\n        <button class=\"btn step-btn\" id=\"btnStepBack5\" title=\"后退 5 秒\">-5s</button>\n        <button class=\"btn step-btn\" id=\"btnStepBack\" title=\"后退 1 秒\">-1s</button>\n        <button class=\"btn step-btn\" id=\"btnStepFwd\" title=\"前进 1 秒\">+1s</button>\n        <button class=\"btn step-btn\" id=\"btnStepFwd5\" title=\"前进 5 秒\">+5s</button>\n        <span class=\"time-readout\" id=\"timeReadout\">00:00.0 / 00:45.0</span>\n      </div>\n      <div class=\"ctrl-right\">\n        <div class=\"speed-group\" id=\"speedGroup\">\n          <button class=\"speed-btn\" data-speed=\"0.25\">0.25x</button>\n          <button class=\"speed-btn\" data-speed=\"0.5\">0.5x</button>\n          <button class=\"speed-btn active\" data-speed=\"1\">1x</button>\n          <button class=\"speed-btn\" data-speed=\"2\">2x</button>\n          <button class=\"speed-btn\" data-speed=\"4\">4x</button>\n        </div>\n      </div>\n    </div>\n  </div>";
+  const PLAYER_MARKUP = "<div class=\"s4r-topbar\">\n    <div class=\"s4r-brand\">\n      <span id=\"s4rTitleText\">SWAT4 2D Tactical Replay</span><span class=\"s4r-beta-pill\" id=\"s4rBetaBadge\">PUBLIC BETA</span>\n      <span class=\"badge\" id=\"mapBadge\">加载中...</span>\n    </div>\n    <div class=\"toolbar\">\n      <button class=\"btn active\" id=\"btnTrails\" title=\"显示玩家移动轨迹尾迹\">轨迹尾迹</button>\n      <button class=\"btn active\" id=\"btnFov\" title=\"显示玩家视线扇形光锥\">视线扇形</button>\n      <button class=\"btn active\" id=\"btnLabels\" title=\"显示玩家名字与装备\">单位标签</button>\n      <button class=\"btn\" id=\"btnSplit\" title=\"并排展示全部楼层\">全层并排</button>\n      <div class=\"sep\"></div>\n      <button class=\"btn\" id=\"btnResetView\">Reset View</button>\n      <button class=\"btn\" id=\"btnMatches\" style=\"display:none\">Matches</button>\n      <button class=\"btn\" id=\"btnShare\" style=\"display:none\">Share</button>\n      <button class=\"btn accent\" id=\"btnLoadFiles\">Import Local</button>\n      <button class=\"btn\" id=\"btnFullscreen\">Fullscreen</button>\n      <div class=\"s4r-lang-switch\" id=\"s4rLangSwitch\" role=\"group\" aria-label=\"Language\">\n        <button class=\"s4r-lang-btn\" type=\"button\" data-lang=\"en\">EN</button>\n        <button class=\"s4r-lang-btn\" type=\"button\" data-lang=\"zh\">中文</button>\n      </div>\n      <input type=\"file\" id=\"fileInput\" multiple accept=\".json,.svg,.gz,.s4rep\" />\n    </div>\n  </div>\n\n  <div class=\"workspace\">\n        <aside class=\"s4r-hub-drawer\" id=\"s4rHubDrawer\" aria-label=\"Server Match Archive\">\n      <div class=\"s4r-hub-hdr\">\n        <div class=\"s4r-hub-title\"><span id=\"s4rHubTitle\">Server Match Archive</span></div>\n        <div style=\"display:flex;gap:5px;align-items:center\">\n          <button class=\"btn\" id=\"s4rHubRefresh\" type=\"button\" style=\"padding:3px 7px;font-size:11px\">Refresh</button>\n          <button class=\"btn\" id=\"s4rHubClose\" type=\"button\" style=\"padding:3px 7px;font-size:11px\">×</button>\n        </div>\n      </div>\n      <div class=\"s4r-hub-filters\">\n        <div class=\"s4r-hub-filter-row\">\n          <select class=\"s4r-hub-select\" id=\"s4rHubServer\"><option value=\"\">All Servers</option></select>\n          <select class=\"s4r-hub-select\" id=\"s4rHubMode\"><option value=\"\">All Modes</option></select>\n        </div>\n        <input class=\"s4r-hub-input\" id=\"s4rHubSearch\" type=\"search\" placeholder=\"Search map or player...\" />\n      </div>\n      <div class=\"s4r-hub-meta\">\n        <span id=\"s4rHubCount\">0 matches</span>\n        <span id=\"s4rHubRetain\">30-day archive</span>\n      </div>\n      <div class=\"s4r-hub-list\" id=\"s4rHubList\"></div>\n      <div class=\"s4r-hub-foot\">\n        <span id=\"s4rHubDropCta\">Local Playback: Drag &amp; drop .replay.json(.gz) anywhere</span>\n      </div>\n    </aside>\n    <div class=\"stage-wrap\" id=\"stageWrap\">\n      <canvas id=\"radarCanvas\"></canvas>\n      <div class=\"hud-float-tl\">\n        <div class=\"floor-bar\" id=\"floorBar\"></div>\n        <div class=\"info-chip\" id=\"coordChip\">World: X=0, Y=0 | 点击单位选中 · 拖拽平移 · 滚轮缩放 · 可直接拖入 .replay.json(.gz) 或 .scan.json</div>\n      </div>\n      <div class=\"track-lock-banner\" id=\"trackLockBanner\">\n        <span id=\"trackLockLabel\">🔒 已锁定追踪</span>\n        <button class=\"track-lock-btn\" id=\"trackLockCancelBtn\" type=\"button\">取消追踪</button>\n      </div>\n      <div class=\"import-banner\" id=\"importBanner\">\n        <span id=\"importBannerText\"></span>\n        <button class=\"import-banner-close\" id=\"importBannerClose\" type=\"button\" title=\"关闭提示\">×</button>\n      </div>\n      <div class=\"hud-float-tr-stack\">\n        <div class=\"hud-float-tr\" id=\"objHud\">\n          <div class=\"obj-hdr\"><span id=\"objHdrTitle\">Mission Objectives</span><span id=\"objProgress\">0/0</span></div>\n          <div id=\"objList\"></div>\n        </div>\n        <div class=\"unit-inspector\" id=\"unitInspector\"></div>\n      </div>\n      <div class=\"hud-float-bl\" id=\"legendBox\">\n        <div class=\"legend-hdr\" id=\"legendHeader\" title=\"点击折叠或展开图例\">\n          <span id=\"legendHdrTitle\">Legend</span>\n          <span class=\"legend-toggle\" id=\"legendToggle\">▾ 收起</span>\n        </div>\n        <div class=\"legend-body\">\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">单位与状态</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">SWAT(蓝队)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#ff6b3d\" stroke=\"#f0f7ff\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">SWAT(红队)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.4\" fill=\"rgba(16,185,129,0.22)\" stroke=\"#34d399\" stroke-width=\"1.4\"/><line x1=\"9\" y1=\"1.2\" x2=\"9\" y2=\"4.2\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"9\" y1=\"9.8\" x2=\"9\" y2=\"12.8\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"3.2\" y1=\"7\" x2=\"6.2\" y2=\"7\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/><line x1=\"11.8\" y1=\"7\" x2=\"14.8\" y2=\"7\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">狙击手(Sierra)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#0ea5e9\" stroke=\"#e0f2fe\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">友方NPC</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"8.2\" r=\"3.6\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><text x=\"9\" y=\"5.5\" text-anchor=\"middle\" font-size=\"6.8\" font-weight=\"bold\" fill=\"#ffd43b\">★</text></svg><span class=\"legend-lbl\">小队队长</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.6\" fill=\"#3b9eff\" stroke=\"#ffd43b\" stroke-width=\"1.8\"/></svg><span class=\"legend-lbl\">VIP</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#e63946\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">嫌犯</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#e63946\" stroke=\"#ff1744\" stroke-width=\"1.6\"/><circle cx=\"9\" cy=\"7\" r=\"6.3\" fill=\"none\" stroke=\"#ff5722\" stroke-width=\"1\" stroke-dasharray=\"2,1.5\"/></svg><span class=\"legend-lbl\">高危嫌犯(自爆/RPG/榴弹)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#2dd4bf\" stroke=\"#0b1119\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">人质</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"8\" cy=\"7.5\" r=\"3.6\" fill=\"#e63946\" stroke=\"#0b1119\" stroke-width=\"1\"/><circle cx=\"8\" cy=\"7.5\" r=\"5.3\" fill=\"none\" stroke=\"#facc15\" stroke-width=\"1.2\" stroke-dasharray=\"2.1,1.3\"/><circle cx=\"13.2\" cy=\"3.6\" r=\"3.1\" fill=\"#ca8a04\" stroke=\"#fef08a\" stroke-width=\"0.9\"/><text id=\"legIcoSurrender\" x=\"13.2\" y=\"5.1\" text-anchor=\"middle\" font-size=\"4.6\" font-weight=\"bold\" fill=\"#ffffff\">S</text></svg><span class=\"legend-lbl\">嫌犯投降</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"3.6\" fill=\"#2dd4bf\" stroke=\"#0b1119\" stroke-width=\"1\"/><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"none\" stroke=\"#6ee7b7\" stroke-width=\"1.25\" stroke-dasharray=\"2.1,1.3\"/></svg><span class=\"legend-lbl\">人质顺从</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"#b5852a\" stroke=\"#ffe29a\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">被捕/解救</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#101824\" stroke=\"#3b9eff\" stroke-width=\"1.4\"/><circle cx=\"9\" cy=\"6.1\" r=\"2.5\" fill=\"#e2ecf8\"/><rect x=\"7.5\" y=\"7.9\" width=\"3\" height=\"1.8\" rx=\"0.4\" fill=\"#e2ecf8\"/><circle cx=\"8.1\" cy=\"6.0\" r=\"0.65\" fill=\"#101824\"/><circle cx=\"9.9\" cy=\"6.0\" r=\"0.65\" fill=\"#101824\"/></svg><span class=\"legend-lbl\">阵亡</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(245,158,11,0.3)\" stroke=\"#fbbf24\" stroke-width=\"1.4\"/><line x1=\"9\" y1=\"4\" x2=\"9\" y2=\"10\" stroke=\"#fef08a\" stroke-width=\"1.9\"/><line x1=\"6\" y1=\"7\" x2=\"12\" y2=\"7\" stroke=\"#fef08a\" stroke-width=\"1.9\"/></svg><span class=\"legend-lbl\">重伤倒地</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#f59e0b\" stroke=\"#0b1119\" stroke-width=\"1.2\"/><text x=\"9\" y=\"10\" text-anchor=\"middle\" font-size=\"8.5\" font-weight=\"bold\" fill=\"#0b1119\">!</text></svg><span class=\"legend-lbl\">未汇报(含倒地队友)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"#22c55e\" stroke=\"#0b1119\" stroke-width=\"1.2\"/><text x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"8\" font-weight=\"bold\" fill=\"#ffffff\">✓</text></svg><span class=\"legend-lbl\">已汇报</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(2,132,199,0.28)\" stroke=\"#38bdf8\" stroke-width=\"1.2\" stroke-dasharray=\"2.2,1.4\"/><text x=\"9\" y=\"9.1\" text-anchor=\"middle\" font-size=\"5.2\" font-weight=\"bold\" fill=\"#e0f2fe\">EMT</text></svg><span class=\"legend-lbl\">EMT转运</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"4.5\" cy=\"9\" r=\"2.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.1\" stroke-dasharray=\"1.8,1.2\"/><line x1=\"6.5\" y1=\"8.2\" x2=\"10.5\" y2=\"6.2\" stroke=\"#c084fc\" stroke-width=\"1.3\"/><circle cx=\"12.5\" cy=\"5.5\" r=\"3.4\" fill=\"#3b9eff\" stroke=\"#7dd3fc\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">侧身(蓝)/侧头(紫)探出</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"8\" cy=\"7.5\" r=\"3.5\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><path d=\"M11,5.2 A5.2,5.2 0 0,1 13.5,9.5\" fill=\"none\" stroke=\"#2dd4bf\" stroke-width=\"1.4\" stroke-dasharray=\"2,1.2\"/><circle cx=\"13.5\" cy=\"9.5\" r=\"1.4\" fill=\"#5eead4\"/></svg><span class=\"legend-lbl\">自由转头</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"5.2\" cy=\"7\" r=\"3.2\" fill=\"#3b9eff\" stroke=\"#0b1119\" stroke-width=\"1\"/><path d=\"M9.6,4.4 A4.6,4.6 0 0,1 9.6,9.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"1.4\" stroke-linecap=\"round\"/><path d=\"M12.2,2.8 A7.2,7.2 0 0,1 12.2,11.2\" fill=\"none\" stroke=\"#7dd3fc\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">警员喊话</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,1.5 16,12.5 2,12.5\" fill=\"rgba(255,28,72,0.36)\" stroke=\"#fbbf24\" stroke-width=\"1.4\"/><text x=\"9\" y=\"11\" text-anchor=\"middle\" font-size=\"7.8\" font-weight=\"bold\" fill=\"#fff5d6\">!</text></svg><span class=\"legend-lbl\">违反ROE</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"1.5\" y=\"2.2\" width=\"15\" height=\"9.6\" rx=\"2\" fill=\"rgba(12,74,110,0.88)\" stroke=\"#38bdf8\" stroke-width=\"1.2\"/><path d=\"M4.6,5.6 L12.8,5.6 M10.6,3.8 L12.8,5.6 L10.6,7.4\" fill=\"none\" stroke=\"#34d399\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M13.4,9.2 L5.2,9.2 M7.4,7.4 L5.2,9.2 L7.4,11.0\" fill=\"none\" stroke=\"#fbbf24\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">回收/给予/收到装备</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"1.5\" y=\"2.2\" width=\"15\" height=\"9.6\" rx=\"2\" fill=\"rgba(76,29,149,0.9)\" stroke=\"#c084fc\" stroke-width=\"1.2\"/><path d=\"M4.4,5.4 L13.2,5.4 M11.0,3.7 L13.2,5.4 L11.0,7.1\" fill=\"none\" stroke=\"#60a5fa\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M13.6,8.8 L4.8,8.8 M7.0,7.1 L4.8,8.8 L7.0,10.5\" fill=\"none\" stroke=\"#fb7185\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">切换阵营</span></span>\n            <span class=\"legend-item\"><svg class=\"lg-svg\" width=\"18\" height=\"14\" viewBox=\"0 0 18 14\"><rect x=\"2.4\" y=\"1.8\" width=\"13.2\" height=\"10.4\" rx=\"2.4\" fill=\"rgba(15, 23, 42, 0.9)\" stroke=\"#94a3b8\" stroke-width=\"1.1\"/><path d=\"M4.4,5.4 L10.2,5.4 M8.2,3.8 L10.2,5.4 L8.2,7.0\" fill=\"none\" stroke=\"#2dd4bf\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M7.8,8.8 L13.6,8.8 M11.6,7.2 L13.6,8.8 L11.6,10.4\" fill=\"none\" stroke=\"#94a3b8\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg><span class=\"legend-lbl\">加入/离场</span></span>\n            <span class=\"legend-item\"><svg class=\"lg-svg\" width=\"18\" height=\"14\" viewBox=\"0 0 18 14\"><path d=\"M2.4,7 Q9,1.8 15.6,7 Q9,12.2 2.4,7 Z\" fill=\"rgba(139, 92, 246, 0.24)\" stroke=\"#a78bfa\" stroke-width=\"1.25\"/><circle cx=\"9\" cy=\"7\" r=\"2.1\" fill=\"#e2e8f0\"/></svg><span class=\"legend-lbl\">观察者</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">建筑与门</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#dce9f8\" stroke-width=\"2.6\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">实墙</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#6e92b5\" stroke-width=\"1.8\" stroke-dasharray=\"3.5,2.2\"/></svg><span class=\"legend-lbl\">低矮/透视掩体</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2\" y=\"2\" width=\"14\" height=\"10\" rx=\"1.5\" fill=\"#23364d\" stroke=\"#487099\" stroke-width=\"1\"/><line x1=\"4\" y1=\"12\" x2=\"10\" y2=\"2\" stroke=\"#3b5e82\" stroke-width=\"1.6\"/><line x1=\"9\" y1=\"12\" x2=\"15\" y2=\"2\" stroke=\"#3b5e82\" stroke-width=\"1.6\"/></svg><span class=\"legend-lbl\">楼梯/台阶</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"3\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#f5b041\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><circle cx=\"3\" cy=\"7\" r=\"2\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">关闭门</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"3\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#f5b041\" stroke-width=\"2.8\" stroke-linecap=\"round\"/><line x1=\"7\" y1=\"7\" x2=\"11\" y2=\"7\" stroke=\"#ff5a5f\" stroke-width=\"3.2\" stroke-linecap=\"round\"/><circle cx=\"3\" cy=\"7\" r=\"1.9\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">上锁门</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M14,11 A10,10 0 0,0 4,2\" fill=\"none\" stroke=\"#f5b041\" stroke-width=\"1.1\" stroke-dasharray=\"2.5,2\" opacity=\"0.7\"/><line x1=\"4\" y1=\"11\" x2=\"4\" y2=\"2\" stroke=\"#f5b041\" stroke-width=\"2.4\" stroke-linecap=\"round\"/><circle cx=\"4\" cy=\"11\" r=\"1.9\" fill=\"#ffe4ad\"/></svg><span class=\"legend-lbl\">打开/半开门(含开向与角度)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M14,11 A10,10 0 0,0 4,2\" fill=\"none\" stroke=\"#ff7b54\" stroke-width=\"1.1\" stroke-dasharray=\"2.5,2\" opacity=\"0.75\"/><line x1=\"4\" y1=\"11\" x2=\"4\" y2=\"2\" stroke=\"#ff7b54\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"4\" cy=\"11\" r=\"1.9\" fill=\"#ffb899\"/></svg><span class=\"legend-lbl\">破损门(可开关)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"4.5\" y1=\"11\" x2=\"4.5\" y2=\"2\" stroke=\"#e05a47\" stroke-width=\"2.6\" stroke-linecap=\"round\"/><circle cx=\"4.5\" cy=\"11\" r=\"2.2\" fill=\"#e05a47\" stroke=\"#0b1119\" stroke-width=\"0.6\"/><line x1=\"3.0\" y1=\"9.5\" x2=\"6.0\" y2=\"12.5\" stroke=\"#fde2e2\" stroke-width=\"1.2\" stroke-linecap=\"round\"/><line x1=\"6.0\" y1=\"9.5\" x2=\"3.0\" y2=\"12.5\" stroke=\"#fde2e2\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">破损门(不可互动)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"3\" cy=\"7\" r=\"1.7\" fill=\"#ff7b54\"/><circle cx=\"15\" cy=\"7\" r=\"1.7\" fill=\"#ff7b54\"/><line x1=\"5\" y1=\"9.5\" x2=\"8.2\" y2=\"4.2\" stroke=\"#ff5a5f\" stroke-width=\"2\" stroke-linecap=\"round\"/><line x1=\"10.2\" y1=\"9.8\" x2=\"13.2\" y2=\"4.5\" stroke=\"#ff5a5f\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-dasharray=\"2.4,1.6\"/></svg><span class=\"legend-lbl\">门板损毁</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.4\" y=\"4.8\" width=\"13.2\" height=\"4.4\" rx=\"1\" fill=\"#1e3a5f\" stroke=\"#38bdf8\" stroke-width=\"1.4\"/><line x1=\"9\" y1=\"4.8\" x2=\"9\" y2=\"9.2\" stroke=\"#bae6fd\" stroke-width=\"1\"/><path d=\"M5.8,7 L4.0,7 M12.2,7 L14.0,7\" stroke=\"#7dd3fc\" stroke-width=\"1.2\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">电动门/卷闸门</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.5\" y=\"2.5\" width=\"13\" height=\"9\" rx=\"1.2\" fill=\"rgba(56,189,248,0.22)\" stroke=\"#38bdf8\" stroke-width=\"1.3\"/><line x1=\"4\" y1=\"11.2\" x2=\"10\" y2=\"2.8\" stroke=\"rgba(125,211,252,0.55)\" stroke-width=\"1.1\"/><line x1=\"8.5\" y1=\"11.2\" x2=\"14.5\" y2=\"2.8\" stroke=\"rgba(125,211,252,0.55)\" stroke-width=\"1.1\"/></svg><span class=\"legend-lbl\">移动桥/升降台</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">装置与目标</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,2 15,12 3,12\" fill=\"#ffd43b\" stroke=\"#0b1119\" stroke-width=\"1\"/></svg><span class=\"legend-lbl\">门楔</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"4.5\" y=\"2.5\" width=\"9\" height=\"9\" fill=\"#ff4d4f\" stroke=\"#ffe2e2\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">C2炸药</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polygon points=\"9,1.5 15.5,7 9,12.5 2.5,7\" fill=\"rgba(255,58,68,0.38)\" stroke=\"#ff5a5f\" stroke-width=\"1.4\"/><text x=\"9\" y=\"9.5\" text-anchor=\"middle\" font-size=\"7\" font-weight=\"bold\" fill=\"#ffffff\">!</text></svg><span class=\"legend-lbl\">门板/场景陷阱(!爆/A警/F闪/C阔/N核)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.2\" y=\"1.2\" width=\"13.6\" height=\"11.6\" fill=\"none\" stroke=\"rgba(226,238,255,0.72)\" stroke-width=\"1\" stroke-dasharray=\"2.4,1.6\"/><polygon points=\"9,2.2 14.2,7 9,11.8 3.8,7\" fill=\"rgba(255,58,68,0.36)\" stroke=\"#ff5a5f\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">门框固定陷阱</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(61,220,132,0.18)\" stroke=\"rgba(61,220,132,0.8)\" stroke-width=\"1.3\"/><text x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"8\" font-weight=\"bold\" fill=\"#7ff0b0\">✓</text></svg><span class=\"legend-lbl\">已拆陷阱/拆弹/已收证物</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"4.5\" y1=\"2.5\" x2=\"13.5\" y2=\"11.5\" stroke=\"#ff5a5f\" stroke-width=\"1.9\" stroke-linecap=\"round\"/><line x1=\"13.5\" y1=\"2.5\" x2=\"4.5\" y2=\"11.5\" stroke=\"#ff7b3b\" stroke-width=\"1.9\" stroke-linecap=\"round\"/></svg><span class=\"legend-lbl\">已引爆/损毁(陷阱/易爆/证物)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"5\" y=\"3\" width=\"8\" height=\"9\" rx=\"2\" fill=\"rgba(255,112,48,0.35)\" stroke=\"#ff7b3b\" stroke-width=\"1.3\"/><line x1=\"7\" y1=\"2\" x2=\"11\" y2=\"2\" stroke=\"#ffd43b\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">易爆物品</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"3.5\" y=\"2.2\" width=\"11\" height=\"10\" rx=\"2\" fill=\"rgba(192,132,252,0.3)\" stroke=\"#d8b4fe\" stroke-width=\"1.3\"/><text id=\"legIcoEv\" x=\"9\" y=\"9.6\" text-anchor=\"middle\" font-size=\"6.2\" font-weight=\"bold\" fill=\"#f5e6ff\">EV</text></svg><span class=\"legend-lbl\">未收证物</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"3\" y=\"3.5\" width=\"12\" height=\"8.5\" rx=\"1.5\" fill=\"rgba(251,191,36,0.35)\" stroke=\"#fbbf24\" stroke-width=\"1.3\"/><path d=\"M6.5,3.5 L6.5,1.8 L11.5,1.8 L11.5,3.5\" fill=\"none\" stroke=\"#fde68a\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">公文包</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M9,1.5 A5.5,5.5 0 0,0 9,12.5\" fill=\"rgba(52,211,153,0.22)\" stroke=\"#34d399\" stroke-width=\"1.3\" stroke-dasharray=\"2.4,1.3\"/><path d=\"M9,1.5 A5.5,5.5 0 0,1 9,12.5\" fill=\"rgba(251,191,36,0.22)\" stroke=\"#fbbf24\" stroke-width=\"1.3\" stroke-dasharray=\"2.4,1.3\"/><text id=\"legIcoExtract\" x=\"9\" y=\"9.8\" text-anchor=\"middle\" font-size=\"6.4\" font-weight=\"bold\" fill=\"#e6fff2\">EX</text></svg><span class=\"legend-lbl\">撤离点(VIP绿/抢劫金)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5\" fill=\"rgba(255,59,48,0.28)\" stroke=\"#ff5a5f\" stroke-width=\"1.4\"/><text x=\"9\" y=\"10\" text-anchor=\"middle\" font-size=\"7.5\" font-weight=\"bold\" fill=\"#ffe0e0\">B</text></svg><span class=\"legend-lbl\">炸弹目标</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"6.2\" cy=\"7\" r=\"4.6\" fill=\"none\" stroke=\"#ff2a55\" stroke-width=\"1.3\" stroke-dasharray=\"2.2,1.4\"/><circle cx=\"6.2\" cy=\"7\" r=\"2.3\" fill=\"rgba(255,42,85,0.4)\" stroke=\"#ff6b81\" stroke-width=\"0.9\"/><line x1=\"10.8\" y1=\"7\" x2=\"12.6\" y2=\"7\" stroke=\"#ff4d6d\" stroke-width=\"1\" stroke-dasharray=\"1.5,1\"/><rect x=\"12.6\" y=\"4.2\" width=\"4.4\" height=\"5.6\" rx=\"1\" fill=\"rgba(61,220,132,0.25)\" stroke=\"#3ddc84\" stroke-width=\"1.1\"/></svg><span class=\"legend-lbl\">激光安保(红未解/绿已解)与开关</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><rect x=\"2.5\" y=\"2.2\" width=\"13\" height=\"9.6\" fill=\"rgba(255,112,48,0.22)\" stroke=\"#ff8038\" stroke-width=\"1.3\" stroke-dasharray=\"2.6,1.4\"/><line x1=\"2.5\" y1=\"2.2\" x2=\"15.5\" y2=\"11.8\" stroke=\"#ff944d\" stroke-width=\"1\"/><line x1=\"15.5\" y1=\"2.2\" x2=\"2.5\" y2=\"11.8\" stroke=\"#ff944d\" stroke-width=\"1\"/></svg><span class=\"legend-lbl\">阔剑触发区</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"none\" stroke=\"rgba(255,255,255,0.2)\" stroke-width=\"2\"/><path d=\"M9,2.2 A4.8,4.8 0 1,1 4.4,8.6\" fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"2\"/></svg><span class=\"legend-lbl\">交互进度环(撬锁/C2/门楔/逮捕)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"none\" stroke=\"rgba(255,255,255,0.2)\" stroke-width=\"2\"/><path d=\"M9,2.2 A4.8,4.8 0 1,1 4.4,8.6\" fill=\"none\" stroke=\"#3ddc84\" stroke-width=\"2\"/></svg><span class=\"legend-lbl\">治疗/拆陷阱/拆弹进度环</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">道具与爆炸</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(166,240,255,0.28)\" stroke=\"#a6f0ff\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">闪光/九连闪</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(82,227,154,0.26)\" stroke=\"#52e39a\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">催泪瓦斯</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(180,196,214,0.32)\" stroke=\"#cbd5e1\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">烟雾弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(255,112,67,0.26)\" stroke=\"#ff7043\" stroke-width=\"1.4\" stroke-dasharray=\"2.5,1.5\"/></svg><span class=\"legend-lbl\">震撼弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M3,7 L15,1.8 A13,13 0 0,1 15,12.2 Z\" fill=\"rgba(255,165,50,0.24)\" stroke=\"#ffb946\" stroke-width=\"1.1\" stroke-dasharray=\"2.4,1.4\"/><path d=\"M3,7 L10,4.2 A7,7 0 0,1 10,9.8 Z\" fill=\"rgba(255,65,55,0.45)\" stroke=\"#ff5f55\" stroke-width=\"1.1\"/></svg><span class=\"legend-lbl\">C2破门范围(致伤/震晕)</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(255,20,60,0.34)\" stroke=\"#ff1744\" stroke-width=\"1.6\"/><circle cx=\"9\" cy=\"7\" r=\"2.3\" fill=\"#ffd6df\" stroke=\"#ff1744\" stroke-width=\"0.9\"/></svg><span class=\"legend-lbl\">自爆背心引爆</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.8\" fill=\"rgba(255,78,38,0.34)\" stroke=\"#ff5722\" stroke-width=\"1.5\"/></svg><span class=\"legend-lbl\">RPG/破片/陷阱/易爆</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M1.8,7 L10.2,3.2 L10.2,10.8 Z\" fill=\"rgba(255,167,38,0.35)\" stroke=\"#ffa726\" stroke-width=\"1.1\"/><circle cx=\"14\" cy=\"7\" r=\"3.2\" fill=\"rgba(255,145,0,0.34)\" stroke=\"#ffb74d\" stroke-width=\"1.15\" stroke-dasharray=\"2.2,1.3\"/><circle cx=\"14\" cy=\"7\" r=\"1.1\" fill=\"#ffe096\"/></svg><span class=\"legend-lbl\">胡椒喷雾(扇)/胡椒球持续气雾</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.5\" fill=\"none\" stroke=\"#ffd43b\" stroke-width=\"1.2\" opacity=\"0.6\"/><circle cx=\"9\" cy=\"7\" r=\"3.0\" fill=\"none\" stroke=\"#ffd43b\" stroke-width=\"1.4\"/></svg><span class=\"legend-lbl\">警报触发波</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(250,204,21,0.34)\" stroke=\"#facc15\" stroke-width=\"1.4\"/><circle cx=\"9\" cy=\"7\" r=\"2.7\" fill=\"none\" stroke=\"#d8b4fe\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">豆袋/橡胶弹受控</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"5.4\" fill=\"rgba(255,145,0,0.34)\" stroke=\"#ff9100\" stroke-width=\"1.4\" stroke-dasharray=\"2.4,1.3\"/><circle cx=\"9\" cy=\"7\" r=\"2.6\" fill=\"#ffa726\"/></svg><span class=\"legend-lbl\">胡椒喷雾/胡椒弹受控</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><circle cx=\"9\" cy=\"7\" r=\"4.5\" fill=\"rgba(163,230,53,0.28)\"/><rect x=\"5.5\" y=\"5.8\" width=\"7\" height=\"2.4\" fill=\"#bef264\"/></svg><span class=\"legend-lbl\">荧光棒</span></span>\n          </div>\n          <div class=\"legend-row\">\n            <span class=\"legend-cat\">武器与近战</span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"15\" y2=\"7\" stroke=\"#ffe066\" stroke-width=\"1.8\"/><circle cx=\"15\" cy=\"7\" r=\"1.6\" fill=\"#ffeb8c\"/></svg><span class=\"legend-lbl\">枪械弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"16\" y2=\"7\" stroke=\"#ffa848\" stroke-width=\"1.7\"/><polygon points=\"9,4 12,7 9,10 6,7\" fill=\"#ffa038\"/></svg><span class=\"legend-lbl\">穿射弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"2,10 9,4 16,9\" fill=\"none\" stroke=\"#6eeeff\" stroke-width=\"1.6\" stroke-dasharray=\"3,1.5\"/><circle cx=\"9\" cy=\"4\" r=\"1.8\" fill=\"#e0fcff\"/></svg><span class=\"legend-lbl\">跳弹反弹</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"13\" y2=\"7\" stroke=\"#34d399\" stroke-width=\"2.2\"/><line x1=\"2\" y1=\"7\" x2=\"13\" y2=\"7\" stroke=\"#ecfdf5\" stroke-width=\"0.9\"/><circle cx=\"13.5\" cy=\"7\" r=\"2.6\" fill=\"none\" stroke=\"#6ee7b7\" stroke-width=\"1.2\"/></svg><span class=\"legend-lbl\">狙击弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><path d=\"M2,10 Q8,2 15,6\" fill=\"none\" stroke=\"#6ee7ff\" stroke-width=\"1.6\" stroke-dasharray=\"2.8,1.5\"/><path d=\"M2,11 Q9,5 15,9\" fill=\"none\" stroke=\"#d8b4fe\" stroke-width=\"1.4\" stroke-dasharray=\"2.4,1.4\"/><line x1=\"2\" y1=\"12\" x2=\"15\" y2=\"12\" stroke=\"#ff5722\" stroke-width=\"2.0\"/></svg><span class=\"legend-lbl\">榴弹/三联弹/RPG弹道</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"1.8,8.2 5.8,4.6 9.6,9.8 14.5,5.5\" fill=\"none\" stroke=\"#4df0ff\" stroke-width=\"1.5\"/><circle cx=\"14.5\" cy=\"5.5\" r=\"2.3\" fill=\"none\" stroke=\"#4df0ff\" stroke-width=\"0.9\" opacity=\"0.85\"/><circle cx=\"14.5\" cy=\"5.5\" r=\"1.15\" fill=\"#d7fdff\"/></svg><span class=\"legend-lbl\">电击枪</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><polyline points=\"2,8 6.5,4.5 10.5,9.5 14,6\" fill=\"none\" stroke=\"#38f9ff\" stroke-width=\"1.6\"/><circle cx=\"13.5\" cy=\"7\" r=\"3.4\" fill=\"none\" stroke=\"#a78bfa\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">近战电击</span></span>\n            <span class=\"legend-item\"><svg class=\"legend-ico\" viewBox=\"0 0 18 14\"><line x1=\"2\" y1=\"7\" x2=\"11\" y2=\"7\" stroke=\"#fb7185\" stroke-width=\"1.7\" stroke-dasharray=\"3,1.5\"/><circle cx=\"13\" cy=\"7\" r=\"3.4\" fill=\"rgba(251,113,133,0.22)\" stroke=\"#fb7185\" stroke-width=\"1.3\"/></svg><span class=\"legend-lbl\">近战攻击</span></span>\n          </div>\n        </div>\n      </div>\n      <div class=\"drop-overlay\" id=\"dropOverlay\">\n        <div id=\"dropTitleText\">Drop replay or blueprint files to import</div>\n        <div id=\"dropSubText\" style=\"font-size:13px;color:#8bb0d6;font-weight:400\">Supports *.replay.json / *.replay.json.gz / *.s4rep (100% client-side, never uploaded)</div>\n      </div>\n    </div>\n\n    <aside class=\"sidebar\" id=\"sidebar\" data-mob-tab=\"units\">\n      <div class=\"side-mob-bar\" id=\"sideMobBar\" role=\"tablist\" aria-label=\"Sidebar Tabs\">\n        <button class=\"side-mob-tab active\" id=\"mobTabUnits\" type=\"button\" role=\"tab\" aria-selected=\"true\" data-tab=\"units\"><span id=\"mobTabUnitsLabel\">单位状态</span><span class=\"side-mob-badge\" id=\"mobUnitsBadge\">—</span></button>\n        <button class=\"side-mob-tab\" id=\"mobTabFeed\" type=\"button\" role=\"tab\" aria-selected=\"false\" data-tab=\"feed\"><span id=\"mobTabFeedLabel\">战术事件流</span><span class=\"side-mob-badge\" id=\"mobFeedBadge\">0</span></button>\n        <button class=\"side-mob-toggle\" id=\"mobSideToggle\" type=\"button\" title=\"收起底栏\">▾</button>\n      </div>\n      <div class=\"side-section\" id=\"rosterSection\">\n        <div class=\"side-title\" id=\"rosterHeader\" title=\"点击折叠或展开玩家列表\">\n          <span class=\"side-title-left\"><span class=\"collapse-arrow\" id=\"rosterArrow\">▾</span><span id=\"rosterTitleText\">Units &amp; Status</span></span>\n          <span id=\"aliveSummary\" style=\"font-family:Consolas,monospace;color:#b9d4f2\">4v4</span>\n        </div>\n        <div class=\"coop-status-bar\" id=\"coopStatusBar\"></div>\n        <div class=\"roster\" id=\"roster\"></div>\n      </div>\n      <div class=\"side-splitter\" id=\"sideSplitter\" role=\"separator\" aria-orientation=\"horizontal\" title=\"Drag to resize\"></div>\n      <div class=\"feed-wrap\" id=\"feedSection\">\n        <div class=\"side-title\" id=\"feedHeader\" title=\"点击折叠或展开战术事件流\">\n          <span class=\"side-title-left\"><span class=\"collapse-arrow\" id=\"feedArrow\">▾</span><span id=\"feedTitleText\">Tactical Event Feed</span></span>\n          <span class=\"feed-hdr-right\"><button class=\"feed-auto-pill\" id=\"feedAutoBadge\" type=\"button\" style=\"display:none\"></button><span id=\"evCount\" style=\"font-family:Consolas,monospace\">0</span></span>\n        </div>\n        <div class=\"feed-mob-status\" id=\"feedMobStatus\"><button class=\"feed-auto-pill\" id=\"feedMobAutoBadge\" type=\"button\"></button></div>\n        <div class=\"feed-list\" id=\"feedList\"></div>\n      </div>\n    </aside>\n  </div>\n\n  <div class=\"controls\">\n    <div class=\"timeline-row\">\n      <div class=\"timeline-track\" id=\"timelineTrack\">\n        <div class=\"timeline-progress\" id=\"timelineProgress\" style=\"width:0%\"></div>\n        <div class=\"timeline-markers\" id=\"timelineMarkers\"></div>\n      </div>\n    </div>\n    <div class=\"ctrl-row\">\n      <div class=\"ctrl-left\">\n        <button class=\"btn active\" id=\"btnPlay\" style=\"min-width:74px;justify-content:center\">暂停</button>\n        <button class=\"btn step-btn\" id=\"btnStepBack5\" title=\"后退 5 秒\">-5s</button>\n        <button class=\"btn step-btn\" id=\"btnStepBack\" title=\"后退 1 秒\">-1s</button>\n        <button class=\"btn step-btn\" id=\"btnStepFwd\" title=\"前进 1 秒\">+1s</button>\n        <button class=\"btn step-btn\" id=\"btnStepFwd5\" title=\"前进 5 秒\">+5s</button>\n        <span class=\"time-readout\" id=\"timeReadout\">00:00.0 / 00:45.0</span>\n      </div>\n      <div class=\"ctrl-right\">\n        <div class=\"speed-group\" id=\"speedGroup\">\n          <button class=\"speed-btn\" data-speed=\"0.25\">0.25x</button>\n          <button class=\"speed-btn\" data-speed=\"0.5\">0.5x</button>\n          <button class=\"speed-btn active\" data-speed=\"1\">1x</button>\n          <button class=\"speed-btn\" data-speed=\"2\">2x</button>\n          <button class=\"speed-btn\" data-speed=\"4\">4x</button>\n        </div>\n      </div>\n    </div>\n  </div>";
 
   // ---- Pure client-side *.scan.json instant preview compiler (zero backend needed!) ----
   function compileRawScanToBlueprint(scan) {
@@ -15,6 +15,7 @@
     const cells = scan.cells || [];
     const wallHits = scan.wall_hits || [];
     const doors = scan.doors || [];
+    const movers = Array.isArray(scan.movers) ? scan.movers : [];
     const pois = scan.pois || [];
     if (!cells.length) throw new Error((global.SWAT4ReplayI18N ? global.SWAT4ReplayI18N.t("errNoCells") : "No walkable cells in scan"));
 
@@ -606,6 +607,28 @@
       }
       return flIdx < floors.length ? flIdx : floors.length - 1;
     };
+
+    const playableMovers = movers.filter(m => {
+      const zm = (typeof m.z_min === "number") ? m.z_min : (typeof m.z === "number" ? m.z : null);
+      const zx = (typeof m.z_max === "number") ? m.z_max : zm;
+      if (zm === null) return true;
+      return zx >= (zMinAll - 280) && zm <= (zMaxAll + 320);
+    });
+    for (let i = 0; i < playableMovers.length; i++) {
+      const m = playableMovers[i];
+      const ks = (Array.isArray(m.keys) && m.keys.length) ? m.keys : [[Number(m.x || 0), Number(m.y || 0), Number(m.z_min ?? m.z ?? 0), Number(m.z_max ?? m.z ?? 0), Number(m.yaw || 0), Number(m.w || 64), Number(m.d || 16)]];
+      for (let k = 0; k < ks.length; k++) {
+        const ko = ks[k];
+        if (!Array.isArray(ko) || ko.length < 2) continue;
+        const cx = Number(ko[0]), cy = Number(ko[1]);
+        const r = Math.max(Number(ko[5] || m.w || 64), Number(ko[6] || m.d || 16)) * 0.5;
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+        if (cx - r < minX) minX = cx - r;
+        if (cx + r > maxX) maxX = cx + r;
+        if (cy - r < minY) minY = cy - r;
+        if (cy + r > maxY) maxY = cy + r;
+      }
+    }
 
     const padding = 48;
     const spanX = Math.max(maxX - minX, 64);
@@ -1303,6 +1326,7 @@
       ...(stackSplits ? { stack_splits: stackSplits } : {}),
       floors,
       doors: playableDoors,
+      movers: playableMovers,
       pois: playablePois,
       dynamicDoorsOnly: true,
       _floorCellGrid: floorCellGrid,
@@ -1552,9 +1576,16 @@
   function getEventZOff(ev) {
     if (!ev) return 64;
     const t = ev.type;
-    if (t === "door_open" || t === "door_close" || t === "door_breach" || t === "door_wedge" || t === "door_detach") return 80;
-    if (t === "grenade_detonate" || t === "prop_explode" || t === "trap_trigger" || t === "script_blast" ||
-        t === "pepper_cloud" || t === "evidence_secured" || t === "evidence_destroyed" || t === "evidence_reclaimed") return 16;
+    if (t === "mover_open" || t === "mover_close" || t === "mover_move") return 0;
+    if (t === "door_open" || t === "door_close" || t === "door_breach" || t === "door_wedge" ||
+        t === "door_unwedge" || t === "door_unlock" || t === "door_lock" ||
+        t === "door_c2_plant" || t === "door_c2_remove" || t === "door_detach") return 80;
+    if (t === "grenade_detonate" || t === "prop_explode" || t === "trap_trigger" || t === "trap_disarm" ||
+        t === "bomb_defused" || t === "toolkit_start" || t === "toolkit_stop" || t === "laser_disable" ||
+        t === "zone_disable" || t === "script_blast" || t === "pepper_cloud" ||
+        t === "briefcase_drop" || t === "briefcase_move" || t === "briefcase_goal" ||
+        t === "evidence_secure" || t === "evidence_destroy" || t === "evidence_reclaim" ||
+        t === "evidence_secured" || t === "evidence_destroyed" || t === "evidence_reclaimed") return 16;
     return 64;
   }
 
@@ -1821,6 +1852,9 @@
     for (const d of (rawReplay && Array.isArray(rawReplay.doors) ? rawReplay.doors : [])) {
       pushPt(Number(d.x), Number(d.y), Number(d.z));
     }
+    for (const mv of (rawReplay && Array.isArray(rawReplay.movers) ? rawReplay.movers : [])) {
+      pushPt(Number(mv.x), Number(mv.y), Number(typeof mv.z_min === "number" ? mv.z_min : (mv.z || 0)));
+    }
     for (const ev of (rawReplay && Array.isArray(rawReplay.events) ? rawReplay.events : [])) {
       if (isV2 && typeof ev.x === "number" && typeof ev.y === "number" && (Math.abs(ev.x) > 0.1 || Math.abs(ev.y) > 0.1)) {
         pushPt(Number(ev.x), Number(ev.y), Number(ev.z || 0));
@@ -1933,6 +1967,7 @@
       bounds: { min_x: minX, max_x: maxX, min_y: minY, max_y: maxY },
       floors,
       doors: [],
+      movers: Array.isArray(rawReplay && rawReplay.movers) ? rawReplay.movers : [],
       pois: [],
       dynamicDoorsOnly: true,
       isGridFallback: true,
@@ -1981,6 +2016,35 @@
     // Build per-unit sorted timeline tracks (seamlessly handles v2 delta compression + v1 full frames!)
     const unitTracks = new Map();
     for (const p of players) unitTracks.set(p.id, []);
+
+    const movers = Array.isArray(raw.movers) ? raw.movers.map(mv => ({
+      id: String(mv.id || ""),
+      name: String(mv.name || mv.id || ""),
+      tag: String(mv.tag || ""),
+      cls: String(mv.cls || ""),
+      kind: String(mv.kind || "slide_door"),
+      pair: typeof mv.pair === "number" ? mv.pair : -1,
+      x: Number(mv.x || 0),
+      y: Number(mv.y || 0),
+      z: Number(mv.z || 0),
+      z_min: typeof mv.z_min === "number" ? Number(mv.z_min) : Number(mv.z || 0),
+      z_max: typeof mv.z_max === "number" ? Number(mv.z_max) : (Number(mv.z || 0) + Number(mv.h || 96)),
+      yaw: Number(mv.yaw || 0),
+      w: Math.max(4, Number(mv.w || 64)),
+      d: Math.max(2, Number(mv.d || 16)),
+      h: Math.max(2, Number(mv.h || 96)),
+      key: Number(mv.key || 0),
+      num_keys: Number(mv.num_keys || 2),
+      move_time: Number(mv.move_time || 1),
+      stay_open: Number(mv.stay_open || 0),
+      once: Boolean(mv.once),
+      keys: Array.isArray(mv.keys) ? mv.keys.map(ko => Array.isArray(ko) ? ko.map(Number) : null).filter(Boolean) : [],
+    })) : null;
+    const moverMap = new Map((movers || []).map(mv => [mv.id, mv]));
+    const moverTracks = new Map();
+    if (movers) {
+      for (const mv of movers) moverTracks.set(mv.id, []);
+    }
 
     const invParseCache = new Map();
     const parseInv = (str) => {
@@ -2054,6 +2118,31 @@
             ammo,
             inv,
           });
+        }
+        if (Array.isArray(fr.m)) {
+          for (const mrow of fr.m) {
+            if (!Array.isArray(mrow) || mrow.length < 8) continue;
+            const mid = String(mrow[0]);
+            if (!moverTracks.has(mid)) moverTracks.set(mid, []);
+            const metaM = moverMap.get(mid);
+            const mf = Number(mrow[7] || 0);
+            const mw = (mrow.length >= 10 && Number.isFinite(Number(mrow[8]))) ? Math.max(4, Number(mrow[8])) : (metaM ? metaM.w : 64);
+            const md = (mrow.length >= 10 && Number.isFinite(Number(mrow[9]))) ? Math.max(2, Number(mrow[9])) : (metaM ? metaM.d : 16);
+            moverTracks.get(mid).push({
+              t,
+              cx: Number(mrow[1]),
+              cy: Number(mrow[2]),
+              zMin: Number(mrow[3]),
+              zMax: Number(mrow[4]),
+              yaw: Number(mrow[5]),
+              key: Number(mrow[6] || 0),
+              interp: (mf & 1) !== 0,
+              open: (mf & 2) !== 0,
+              hidden: (mf & 4) !== 0,
+              w: mw,
+              d: md,
+            });
+          }
         }
       }
     } else {
@@ -2208,6 +2297,7 @@
           expand: Number(e.expand || 0),
           duration: Number(e.duration || 0),
           open_dir: Number(e.open_dir || 0),
+          keep_wedge: Boolean(e.keep_wedge),
           obj_idx: typeof e.obj_idx === "number" ? e.obj_idx : -1,
           obj_state: typeof e.obj_state === "number" ? e.obj_state : -1,
           poly: Array.isArray(e.poly) ? e.poly.map(Number) : null,
@@ -2239,6 +2329,42 @@
       }
     }
     events.sort((a, b) => a.t - b.t);
+
+    // Self-heal legacy recorder bpath anomalies in older replays:
+    // 1. Truncate bogus terminal (0,0,0) ExitLocation hops (from HandleDoorImpact uninitialized ExitLocation).
+    // 2. Reclassify legacy multiPellet / shallow-bounce mis-tagged penetration nodes (tag=1 with >= 14.5 deg 3D bend,
+    //    or clear downward-to-upward floor bounce >= 10 deg) back to true ricochet (tag=2).
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (ev.type !== "fire" || !Array.isArray(ev.bpath) || ev.bpath.length < 3) continue;
+      const bp = ev.bpath;
+      const last = bp[bp.length - 1];
+      if (Math.abs(last[0]) < 0.1 && Math.abs(last[1]) < 0.1 && Math.abs(last[2]) < 0.1) {
+        const prev = bp[bp.length - 2];
+        const d0 = Math.hypot(prev[0], prev[1], prev[2]);
+        if (d0 > 200) {
+          bp.pop();
+          bp[bp.length - 1][3] = 3;
+          ev.tx = prev[0]; ev.ty = prev[1]; ev.tz = prev[2];
+          if (bp.length < 3) { ev.bpath = null; continue; }
+        }
+      }
+      for (let k = 1; k < bp.length - 1; k++) {
+        if (bp[k][3] !== 1) continue;
+        const p0 = bp[k - 1], p1 = bp[k], p2 = bp[k + 1];
+        const v0x = p1[0] - p0[0], v0y = p1[1] - p0[1], v0z = p1[2] - p0[2];
+        const v1x = p2[0] - p1[0], v1y = p2[1] - p1[1], v1z = p2[2] - p1[2];
+        const l0 = Math.hypot(v0x, v0y, v0z);
+        const l1 = Math.hypot(v1x, v1y, v1z);
+        if (l0 < 8 || l1 < 25) continue;
+        const cosA = (v0x * v1x + v0y * v1y + v0z * v1z) / (l0 * l1);
+        const bendDeg = Math.acos(Math.max(-1, Math.min(1, cosA))) * (180 / Math.PI);
+        const floorBounce = (v0z < -12 && v1z > 8 && bendDeg >= 10.0);
+        if (bendDeg >= 14.5 || floorBounce) {
+          bp[k][3] = 2;
+        }
+      }
+    }
 
     // Filter out legacy false shared-reaction prop_explode duplicates (where multiple distant props >90 UU away
     // were simultaneously marked exploded at the exact same timestamp & coordinates of one exploding sibling prop).
@@ -2465,6 +2591,21 @@
       }
     }
 
+    const moverEvents = [];
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if ((ev.type === "mover_open" || ev.type === "mover_close") && ev.target) {
+        moverEvents.push(ev);
+      }
+      if (Array.isArray(ev.poly) && ev.poly.length >= 8) {
+        let allZero = true;
+        for (let k = 0; k < ev.poly.length; k++) {
+          if (ev.poly[k] > 0.5) { allZero = false; break; }
+        }
+        ev._zeroPoly = allZero;
+      }
+    }
+
     return {
       _normalized: true,
       format: raw.format || "swat4-replay-v2",
@@ -2480,6 +2621,10 @@
       duration_ms: durationMs,
       sample_hz: Number(raw.sample_hz || 5),
       doors: Array.isArray(raw.doors) ? raw.doors : null,
+      movers,
+      moverMap,
+      moverTracks,
+      moverEvents,
       traps: Array.isArray(raw.traps) ? raw.traps : [],
       props: Array.isArray(raw.props) ? raw.props : [],
       zones: Array.isArray(raw.zones) ? raw.zones : [],
@@ -3907,6 +4052,87 @@
     return map;
   }
 
+  function interpolateMovers(tMs) {
+    const out = new Map();
+    const list = (state.replay && Array.isArray(state.replay.movers) && state.replay.movers.length)
+      ? state.replay.movers
+      : ((state.meta && Array.isArray(state.meta.movers)) ? state.meta.movers : []);
+    if (!list.length) return out;
+    const tracks = (state.replay && state.replay.moverTracks) ? state.replay.moverTracks : null;
+    const openStartByMover = new Map();
+    const mEvs = (state.replay && Array.isArray(state.replay.moverEvents)) ? state.replay.moverEvents : null;
+    if (mEvs && mEvs.length) {
+      for (let i = 0; i < mEvs.length; i++) {
+        const ev = mEvs[i];
+        if (ev.t > tMs) break;
+        if (ev.type === "mover_open") openStartByMover.set(ev.target, ev.t);
+        else openStartByMover.delete(ev.target);
+      }
+    }
+    const lerpAngleDeg = (aDeg, bDeg, u) => {
+      let d = ((bDeg - aDeg) % 360 + 540) % 360 - 180;
+      return aDeg + d * u;
+    };
+    for (const m of list) {
+      const tr = tracks ? tracks.get(m.id) : null;
+      const openStartMs = openStartByMover.has(m.id) ? openStartByMover.get(m.id) : -1;
+      if (!tr || !tr.length) {
+        out.set(m.id, {
+          cx: Number(m.x || 0),
+          cy: Number(m.y || 0),
+          zMin: Number(typeof m.z_min === "number" ? m.z_min : (m.z || 0)),
+          zMax: Number(typeof m.z_max === "number" ? m.z_max : ((m.z || 0) + (m.h || 96))),
+          yaw: Number(m.yaw || 0),
+          w: Math.max(4, Number(m.w || 64)),
+          d: Math.max(2, Number(m.d || 16)),
+          key: Number(m.key || 0),
+          interp: false,
+          open: Number(m.key || 0) > 0,
+          hidden: false,
+          openStartMs,
+        });
+        continue;
+      }
+      if (tMs <= tr[0].t) {
+        const s0 = tr[0];
+        out.set(m.id, { ...s0, interp: false, openStartMs });
+        continue;
+      }
+      const last = tr[tr.length - 1];
+      if (tMs >= last.t) {
+        out.set(m.id, { ...last, interp: Boolean(last.interp && (tMs - last.t) <= 120), openStartMs });
+        continue;
+      }
+      let lo = 0, hi = tr.length - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tr[mid].t <= tMs) lo = mid; else hi = mid;
+      }
+      const a = tr[lo], b = tr[hi];
+      const dt = b.t - a.t;
+      if (dt > 600 || dt <= 0) {
+        out.set(m.id, { ...a, interp: false, openStartMs });
+      } else {
+        const u = Math.max(0, Math.min(1, (tMs - a.t) / dt));
+        out.set(m.id, {
+          cx: a.cx + (b.cx - a.cx) * u,
+          cy: a.cy + (b.cy - a.cy) * u,
+          zMin: a.zMin + (b.zMin - a.zMin) * u,
+          zMax: a.zMax + (b.zMax - a.zMax) * u,
+          yaw: lerpAngleDeg(a.yaw, b.yaw, u),
+          w: a.w + (b.w - a.w) * u,
+          d: a.d + (b.d - a.d) * u,
+          key: u < 0.5 ? a.key : b.key,
+          interp: Boolean(a.interp || b.interp),
+          open: u < 0.5 ? a.open : b.open,
+          hidden: u < 0.5 ? a.hidden : b.hidden,
+          openStartMs,
+        });
+      }
+    }
+    return out;
+  }
+
   // Engine-verified trap attachment classifier (SWATDoorAnimation.ukx / SWATdoubleDoorAnimations.ukx):
   // - "leaf":  attached to rotating DoorHinge/DoorHingeL/DoorHingeR (FragTrap, BoomTrap, C2ChargeLeft/Right, BoobyTrapLeft/Right)
   // - "frame": attached to static DoorParent doorframe bone (BoobyTrapTriggerLeft/Right, DoorWedge, DoorParent)
@@ -4720,7 +4946,7 @@
     return { shouts, roes, roeCounts, totalRoe, itemNotes, revolts, surrenders, teamSwitches, switchedOutUnits, supersededUnits, squadOverrides, leftUnits, joinNotes, leaveNotes, activeSpectators, spectatingUnits, specNotes, absentPlayerUnits };
   }
 
-  function drawSceneForFloor(flIdx, offsetX, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, tMs) {
+  function drawSceneForFloor(flIdx, offsetX, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, tMs, moverStates) {
     const fl = state.meta.floors[flIdx];
     const img = state.floorImages[fl.id];
     const cw = state.meta.canvas.width;
@@ -4966,6 +5192,251 @@
         ctx.fillRect(-4.5, -4.5, 9, 9);
         ctx.strokeRect(-4.5, -4.5, 9, 9);
         ctx.restore();
+      }
+    }
+
+    // 2a. Interactive Engine.Mover actors (electric doors, rolling gates, rotating/sliding bridges, elevators)
+    // Drawn BEFORE the `!state.replay` early return so Movers appear in BOTH pure blueprint previews and animated replays!
+    const activeMoverList = (state.replay && Array.isArray(state.replay.movers) && state.replay.movers.length)
+      ? state.replay.movers
+      : ((state.meta && Array.isArray(state.meta.movers)) ? state.meta.movers : []);
+    if (activeMoverList.length) {
+      const scM = state.meta.canvas.scale || 0.35;
+      const dScaleM = Math.max(0.35, Math.min(1.5, scM / 0.35));
+      const drawObbRect = (cxW, cyW, wUU, dUU, yawDeg, minThickPx) => {
+        const pt = worldToMapPx(cxW, cyW);
+        const wPx = Math.max(4 * dScaleM, wUU * scM);
+        const hPx = Math.max(minThickPx, dUU * scM);
+        ctx.translate(pt.x, pt.y);
+        ctx.rotate((yawDeg * Math.PI) / 180);
+        return { wPx, hPx };
+      };
+      for (const m of activeMoverList) {
+        const cur = (moverStates && moverStates.get(m.id)) || {
+          cx: Number(m.x || 0),
+          cy: Number(m.y || 0),
+          zMin: Number(typeof m.z_min === "number" ? m.z_min : (m.z || 0)),
+          zMax: Number(typeof m.z_max === "number" ? m.z_max : ((m.z || 0) + (m.h || 96))),
+          yaw: Number(m.yaw || 0),
+          w: Math.max(4, Number(m.w || 64)),
+          d: Math.max(2, Number(m.d || 16)),
+          key: Number(m.key || 0),
+          interp: false,
+          open: Number(m.key || 0) > 0,
+          hidden: false,
+          openStartMs: -1,
+        };
+        if (cur.hidden) continue;
+        const kind = String(m.kind || "slide_door");
+        const keys = Array.isArray(m.keys) ? m.keys : [];
+        const k0 = (keys.length >= 1 && Array.isArray(keys[0]) && keys[0].length >= 7) ? keys[0] : null;
+        const k1 = (keys.length >= 2 && Array.isArray(keys[1]) && keys[1].length >= 7) ? keys[1] : null;
+        const curFl = getFloorIndexForZ(cur.zMin, cur.cx, cur.cy, 0);
+        const homeFl = k0 ? getFloorIndexForZ(k0[2], k0[0], k0[1], 0) : curFl;
+
+        if (kind === "elevator") {
+          if (curFl === flIdx) {
+            // Subtle dashed shaft boundary at k0 if present
+            if (k0) {
+              ctx.save();
+              const { wPx, hPx } = drawObbRect(k0[0], k0[1], k0[5], k0[6], k0[4], 6 * dScaleM);
+              ctx.setLineDash([4, 3]);
+              ctx.strokeStyle = "rgba(56, 189, 248, 0.32)";
+              ctx.lineWidth = 1.1;
+              ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+              ctx.restore();
+            }
+            ctx.save();
+            const { wPx, hPx } = drawObbRect(cur.cx, cur.cy, cur.w, cur.d, cur.yaw, 8 * dScaleM);
+            ctx.fillStyle = cur.interp ? "rgba(56, 189, 248, 0.30)" : "rgba(56, 189, 248, 0.18)";
+            ctx.strokeStyle = cur.interp ? "#7dd3fc" : "#38bdf8";
+            ctx.lineWidth = (cur.interp ? 2.1 : 1.5) * dScaleM;
+            ctx.fillRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+            ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+            // Inner diagonal cross truss for lift deck readability
+            ctx.strokeStyle = "rgba(125, 211, 252, 0.34)";
+            ctx.lineWidth = 1.0;
+            ctx.beginPath();
+            ctx.moveTo(-wPx * 0.44, -hPx * 0.44); ctx.lineTo(wPx * 0.44, hPx * 0.44);
+            ctx.moveTo(wPx * 0.44, -hPx * 0.44); ctx.lineTo(-wPx * 0.44, hPx * 0.44);
+            ctx.stroke();
+            ctx.restore();
+            if (cur.interp) {
+              const pt = worldToMapPx(cur.cx, cur.cy);
+              const refZ = k0 ? k0[2] : cur.zMin;
+              const goingUp = k1 ? (Math.abs(cur.zMin - k1[2]) < Math.abs(cur.zMin - refZ) ? (k1[2] >= refZ) : (refZ >= k1[2])) : true;
+              ctx.save();
+              ctx.font = "bold 10px Consolas, sans-serif";
+              ctx.fillStyle = "#bae6fd";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(goingUp ? "▲" : "▼", pt.x, pt.y);
+              ctx.restore();
+            }
+          } else if (keys.length >= 2) {
+            // Draw faint dashed elevator shaft footprint on other floors visited by this lift
+            let matchKey = null;
+            for (const ko of keys) {
+              if (Array.isArray(ko) && ko.length >= 7 && getFloorIndexForZ(ko[2], ko[0], ko[1], 0) === flIdx) {
+                matchKey = ko;
+                break;
+              }
+            }
+            if (matchKey) {
+              ctx.save();
+              const { wPx, hPx } = drawObbRect(matchKey[0], matchKey[1], matchKey[5], matchKey[6], matchKey[4], 6 * dScaleM);
+              ctx.setLineDash([4, 3]);
+              ctx.fillStyle = "rgba(56, 189, 248, 0.05)";
+              ctx.strokeStyle = "rgba(56, 189, 248, 0.34)";
+              ctx.lineWidth = 1.2;
+              ctx.fillRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+              ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+              ctx.restore();
+              const pt = worldToMapPx(matchKey[0], matchKey[1]);
+              ctx.save();
+              ctx.font = "bold 9px Consolas, sans-serif";
+              ctx.fillStyle = "rgba(125, 211, 252, 0.65)";
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(cur.zMin > matchKey[2] ? "▲" : "▼", pt.x, pt.y);
+              ctx.restore();
+            }
+          }
+          continue;
+        }
+
+        if (kind === "bridge" || kind === "hatch") {
+          const onThisFl = (curFl === flIdx) || (kind === "hatch" && homeFl === flIdx);
+          if (!onThisFl) continue;
+          // Draw alternate docked keyframe ghost when present
+          const ghostKey = (cur.open && k0) ? k0 : ((!cur.open && k1) ? k1 : null);
+          if (ghostKey && (Math.hypot(ghostKey[0] - cur.cx, ghostKey[1] - cur.cy) > 10 || Math.abs(ghostKey[4] - cur.yaw) > 8)) {
+            ctx.save();
+            const { wPx, hPx } = drawObbRect(ghostKey[0], ghostKey[1], ghostKey[5], ghostKey[6], ghostKey[4], 4 * dScaleM);
+            ctx.setLineDash([3.5, 3]);
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+            ctx.restore();
+          }
+          ctx.save();
+          const { wPx, hPx } = drawObbRect(cur.cx, cur.cy, cur.w, cur.d, cur.yaw, 5 * dScaleM);
+          ctx.fillStyle = cur.interp ? "rgba(56, 189, 248, 0.30)" : "rgba(56, 189, 248, 0.20)";
+          ctx.strokeStyle = cur.interp ? "#7dd3fc" : "#38bdf8";
+          ctx.lineWidth = (cur.interp ? 2.0 : 1.5) * dScaleM;
+          ctx.fillRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+          ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+          // Structural diagonal hatch stripes inside deck
+          ctx.beginPath();
+          const stepH = Math.max(6, Math.min(14, wPx * 0.25));
+          for (let xh = -wPx * 0.5 + stepH * 0.5; xh < wPx * 0.5; xh += stepH) {
+            ctx.moveTo(xh, -hPx * 0.45);
+            ctx.lineTo(Math.min(wPx * 0.5, xh + hPx * 0.55), hPx * 0.45);
+          }
+          ctx.strokeStyle = "rgba(125, 211, 252, 0.34)";
+          ctx.lineWidth = 1.0;
+          ctx.stroke();
+          ctx.restore();
+          continue;
+        }
+
+        // Barrier Movers: slide_door, rot_door, gate
+        const isGate = (kind === "gate");
+        const onThisFl = isGate ? (homeFl === flIdx || curFl === flIdx) : (curFl === flIdx);
+        if (!onThisFl) continue;
+
+        const liftedHigh = isGate && k0 && (cur.zMin - k0[2]) >= 40;
+        const isPassable = Boolean(cur.open || liftedHigh);
+
+        // Dynamic CS Gas / Smoke occlusion for closed electric doors & rolling gates
+        if (curFl === flIdx || homeFl === flIdx) {
+          const radM = (cur.yaw * Math.PI) / 180;
+          const uxM = Math.cos(radM), uyM = Math.sin(radM);
+          const hwM = cur.w * 0.5;
+          const refCx = (isGate && k0) ? k0[0] : cur.cx;
+          const refCy = (isGate && k0) ? k0[1] : cur.cy;
+          liveGasDoors.push({
+            ax: refCx - uxM * hwM, ay: refCy - uyM * hwM,
+            bx: refCx + uxM * hwM, by: refCy + uyM * hwM,
+            closed: !isPassable && !cur.interp,
+            openStartMs: (isPassable && cur.openStartMs >= 0) ? cur.openStartMs : -1,
+          });
+        }
+
+        // Faint dashed threshold / motion guide when closed or open
+        if (k0 && k1) {
+          const p0 = worldToMapPx(k0[0], k0[1]);
+          const p1 = worldToMapPx(k1[0], k1[1]);
+          const slideDist = Math.hypot(k1[0] - k0[0], k1[1] - k0[1]);
+          if (kind === "slide_door" && slideDist > 8) {
+            ctx.save();
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.34)";
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            ctx.restore();
+          }
+          // When door has retracted away from k0 (or gate is lifted up), draw faint dashed open doorway marker at k0
+          if (isPassable && homeFl === flIdx) {
+            ctx.save();
+            const { wPx, hPx } = drawObbRect(k0[0], k0[1], k0[5], k0[6], k0[4], 3.2 * dScaleM);
+            ctx.setLineDash([3.5, 2.5]);
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.42)";
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+            ctx.restore();
+          }
+        }
+
+        // Vertically lifted rolling gate: show open raised indicator on home floor, skip solid slab on ceiling
+        if (liftedHigh) {
+          if (homeFl === flIdx && k0) {
+            const pt0 = worldToMapPx(k0[0], k0[1]);
+            ctx.save();
+            ctx.font = "bold 8.5px Consolas, sans-serif";
+            ctx.fillStyle = "rgba(125, 211, 252, 0.72)";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("▲", pt0.x, pt0.y);
+            ctx.restore();
+          }
+          continue;
+        }
+
+        // Draw live metallic slab at exact OBB pose (moves smoothly frame-by-frame during 32Hz animation!)
+        if (curFl === flIdx || (isGate && homeFl === flIdx)) {
+          ctx.save();
+          const { wPx, hPx } = drawObbRect(cur.cx, cur.cy, cur.w, cur.d, cur.yaw, 3.6 * dScaleM);
+          ctx.fillStyle = cur.interp ? "#0c4a6e" : (isPassable ? "rgba(30, 58, 95, 0.62)" : "#1e3a5f");
+          ctx.strokeStyle = cur.interp ? "#7dd3fc" : (isPassable ? "rgba(56, 189, 248, 0.72)" : "#38bdf8");
+          ctx.lineWidth = (cur.interp ? 1.9 : 1.4) * dScaleM;
+          ctx.fillRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+          ctx.strokeRect(-wPx * 0.5, -hPx * 0.5, wPx, hPx);
+          if (isGate) {
+            // Security shutter grille ticks
+            ctx.beginPath();
+            const gStep = Math.max(4, Math.min(9, wPx * 0.2));
+            for (let gx = -wPx * 0.5 + gStep; gx < wPx * 0.5; gx += gStep) {
+              ctx.moveTo(gx, -hPx * 0.48);
+              ctx.lineTo(gx, hPx * 0.48);
+            }
+            ctx.strokeStyle = "rgba(186, 230, 253, 0.55)";
+            ctx.lineWidth = 0.9;
+            ctx.stroke();
+          } else {
+            // Electric door center motor/seam accent
+            ctx.strokeStyle = cur.interp ? "#e0f2fe" : "rgba(186, 230, 253, 0.65)";
+            ctx.lineWidth = 1.0;
+            ctx.beginPath();
+            ctx.moveTo(-wPx * 0.28, 0);
+            ctx.lineTo(wPx * 0.28, 0);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
       }
     }
 
@@ -5973,11 +6444,14 @@
         (ev.type === "trap_trigger" && ev.gadget !== "zone") ||
         ev.type === "script_blast" ||
         ((ev.type === "door_breach" || ev.type === "door_detach") && ev.gadget === "c2" && ev.radius > 0 && ev.angle > 0);
-      const hitsThisFloor = Boolean(ev._affectedFloors && ev._affectedFloors.has(flIdx)) || (effFl === flIdx);
-      const originImpactedOtherFl = (effFl !== startFl)
-        ? effFl
-        : ((ev._affectedFloors && ev._affectedFloors.size) ? ev._affectedFloors.values().next().value : startFl);
-      const showCrossFloorBlast = isBlastEvent && !sameFloor && state.meta.floors.length > 1 && (hitsThisFloor || !state.splitMode);
+      const isZeroBlastPoly = Boolean(ev._zeroPoly);
+      const hitsThisFloor = !isZeroBlastPoly && (Boolean(ev._affectedFloors && ev._affectedFloors.has(flIdx)) || (effFl === flIdx));
+      const originImpactedOtherFl = isZeroBlastPoly
+        ? startFl
+        : ((effFl !== startFl)
+          ? effFl
+          : ((ev._affectedFloors && ev._affectedFloors.size) ? ev._affectedFloors.values().next().value : startFl));
+      const showCrossFloorBlast = !isZeroBlastPoly && isBlastEvent && !sameFloor && state.meta.floors.length > 1 && (hitsThisFloor || !state.splitMode);
       if (!sameFloor && !endsHere && !pathTouchesFloor && !showCrossFloorBlast) continue;
 
       const isTaserShot = (ev.type === "taser") || (ev.type === "fire" && (ev.gadget === "taser" || isTaserWeaponName(ev.weapon)));
@@ -6372,34 +6846,50 @@
           const isCross = !sameFloor;
           const flAlpha = isCross ? (hitsThisFloor ? 0.78 : 0.34) : 1.0;
           const fade = (1 - k) * flAlpha;
-          const rawRad = ev.radius || 280;
-          const curUU = rawRad * blastExpandFrac(age, 150);
-          const sc = state.meta.canvas.scale;
-          ctx.save();
-          traceBlastArea(p.x, p.y, curUU, ev.poly);
-          const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, Math.max(12, curUU * sc));
-          grad.addColorStop(0, `rgba(255, 235, 130, ${fade * 0.62})`);
-          grad.addColorStop(0.45, `rgba(255, 110, 35, ${fade * 0.42})`);
-          grad.addColorStop(1, `rgba(255, 38, 38, ${fade * 0.16})`);
-          ctx.fillStyle = grad;
-          ctx.fill();
-          if (isCross) ctx.setLineDash([6, 4]);
-          ctx.strokeStyle = `rgba(255, 128, 56, ${fade * 0.96})`;
-          ctx.lineWidth = isCross ? 1.9 : 2.4;
-          ctx.stroke();
-          ctx.setLineDash([]);
-          // Fast crisp shockwave ring (wall/door occluded)
-          if (age < 340) {
-            const wk = age / 340;
-            const ringUU = Math.max(24 / Math.max(0.01, sc), rawRad * (0.14 + (1 - Math.pow(1 - wk, 2.4)) * 0.84));
-            traceBlastArea(p.x, p.y, ringUU, ev.poly);
-            ctx.strokeStyle = `rgba(255, 220, 140, ${(1 - wk) * 0.85 * flAlpha})`;
-            ctx.lineWidth = 2.2 * (1 - wk);
+          if (isZeroBlastPoly) {
+            // Prop embedded in solid BSP geometry: engine FastTrace blocked at origin (0 damage radius)
+            if (!isCross && age < 900) {
+              const pk = age / 900;
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(p.x, p.y, 3.5 + pk * 5.5, 0, Math.PI * 2);
+              ctx.fillStyle = `rgba(255, 160, 64, ${(1 - pk) * 0.55})`;
+              ctx.fill();
+              ctx.strokeStyle = `rgba(255, 196, 112, ${(1 - pk) * 0.85})`;
+              ctx.lineWidth = 1.4;
+              ctx.stroke();
+              ctx.restore();
+            }
+          } else {
+            const rawRad = ev.radius || 280;
+            const curUU = rawRad * blastExpandFrac(age, 150);
+            const sc = state.meta.canvas.scale;
+            ctx.save();
+            traceBlastArea(p.x, p.y, curUU, ev.poly);
+            const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, Math.max(12, curUU * sc));
+            grad.addColorStop(0, `rgba(255, 235, 130, ${fade * 0.62})`);
+            grad.addColorStop(0.45, `rgba(255, 110, 35, ${fade * 0.42})`);
+            grad.addColorStop(1, `rgba(255, 38, 38, ${fade * 0.16})`);
+            ctx.fillStyle = grad;
+            ctx.fill();
+            if (isCross) ctx.setLineDash([6, 4]);
+            ctx.strokeStyle = `rgba(255, 128, 56, ${fade * 0.96})`;
+            ctx.lineWidth = isCross ? 1.9 : 2.4;
             ctx.stroke();
+            ctx.setLineDash([]);
+            // Fast crisp shockwave ring (wall/door occluded)
+            if (age < 340) {
+              const wk = age / 340;
+              const ringUU = Math.max(24 / Math.max(0.01, sc), rawRad * (0.14 + (1 - Math.pow(1 - wk, 2.4)) * 0.84));
+              traceBlastArea(p.x, p.y, ringUU, ev.poly);
+              ctx.strokeStyle = `rgba(255, 220, 140, ${(1 - wk) * 0.85 * flAlpha})`;
+              ctx.lineWidth = 2.2 * (1 - wk);
+              ctx.stroke();
+            }
+            ctx.restore();
+            if (isCross) drawBlastFloorArrow(p.x, p.y, startFl, flIdx, "#ff8038", 1 - k, hitsThisFloor);
+            else if (originImpactedOtherFl !== startFl) drawBlastFloorArrow(p.x, p.y, originImpactedOtherFl, flIdx, "#ff8038", 1 - k, true);
           }
-          ctx.restore();
-          if (isCross) drawBlastFloorArrow(p.x, p.y, startFl, flIdx, "#ff8038", 1 - k, hitsThisFloor);
-          else if (originImpactedOtherFl !== startFl) drawBlastFloorArrow(p.x, p.y, originImpactedOtherFl, flIdx, "#ff8038", 1 - k, true);
         }
       } else if (ev.type === "trap_trigger" || ev.type === "script_blast") {
         const g = ev.gadget || "explosive";
@@ -8210,6 +8700,7 @@
       const players = interpolatePlayers(state.playTimeMs, shoutRoeStates);
       state.lastRenderedPlayers = players;
       const doorStates = getDoorStatesAt(state.playTimeMs);
+      const moverStates = interpolateMovers(state.playTimeMs);
       const trapZoneStates = getTrapAndZoneStatesAt(state.playTimeMs);
       const actionStates = getActiveActionsAt(state.playTimeMs);
       const briefcaseState = getBriefcaseStateAt(state.playTimeMs, players);
@@ -8227,10 +8718,10 @@
       if (state.splitMode) {
         const stride = state.meta.canvas.width + 32;
         for (let i = 0; i < state.meta.floors.length; i++) {
-          drawSceneForFloor(i, i * stride, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, state.playTimeMs);
+          drawSceneForFloor(i, i * stride, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, state.playTimeMs, moverStates);
         }
       } else {
-        drawSceneForFloor(state.activeFloorIdx, 0, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, state.playTimeMs);
+        drawSceneForFloor(state.activeFloorIdx, 0, players, doorStates, trapZoneStates, actionStates, briefcaseState, throwStates, shoutRoeStates, state.playTimeMs, moverStates);
       }
 
       ctx.restore();
