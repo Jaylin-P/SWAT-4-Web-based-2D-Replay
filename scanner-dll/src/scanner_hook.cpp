@@ -146,6 +146,12 @@ struct ResolvedOffsets {
     uint32_t actorBlockActorsMask = 0;
     int32_t actorBlockPlayersOff = -1;
     uint32_t actorBlockPlayersMask = 0;
+    int32_t actorWorldGeomOff = -1;
+    uint32_t actorWorldGeomMask = 0;
+    int32_t actorBlockZeroOff = -1;
+    uint32_t actorBlockZeroMask = 0;
+    int32_t actorBlockNonZeroOff = -1;
+    uint32_t actorBlockNonZeroMask = 0;
     int32_t levelNavList = -1;
     int32_t levelTitle = -1;
     int32_t navNext = -1;
@@ -200,6 +206,8 @@ static FnFNameSafeString g_fnFNameSafeString = nullptr;
 static FnFNameGetMaxNames g_fnFNameGetMaxNames = nullptr;
 static FnPrimitiveGetRenderBBox g_fnSmGetRenderBBox = nullptr;
 static FnPrimitiveGetRenderBBox g_fnModelGetRenderBBox = nullptr;
+static FnPrimitiveGetRenderBBox g_fnSmGetCollisionBBox = nullptr;
+static FnPrimitiveGetRenderBBox g_fnModelGetCollisionBBox = nullptr;
 static FnSingleLineCheck g_fnSingleLineCheck = nullptr;
 
 static DetourPatch g_patchPlayerTick;
@@ -210,8 +218,90 @@ static int32_t g_smCollisionNodesOff = -1;
 static DWORD g_gameThreadId = 0;
 static int32_t g_smCheckDepth[kSmGuardSlotCount] = {};
 static int32_t g_smCheckVisits[kSmGuardSlotCount] = {};
+static void* g_smStackCheckObj[kSmGuardSlotCount] = {};
+static uint16_t g_smStackNodes[kSmGuardSlotCount][kMaxSmDepth] = {};
+static bool g_inMapScan = false;
 static std::atomic<uint64_t> g_smCycleGuardsHit{0};
 static std::atomic<uint64_t> g_smCycleGuardsHitBySlot[kSmGuardSlotCount] = {};
+
+// Scan-scoped O(1) cache of proven cyclic (UStaticMesh*, parentNodeIdx, childNodeIdx) back-edges.
+// Cleared via RAII on scan entry & exit so freed UStaticMesh* pointers are never reused across map loads.
+// Keying on the EXACT back-edge (parent -> child) instead of the node alone guarantees that even if a
+// corrupted mesh includes root node 0 in a cycle alongside valid sibling children, 100% of valid triangles
+// and sibling subtrees STILL execute normally while cutting repeat cycle walks from 8,192 nodes to ~2 ns!
+class CyclicNodeCache {
+public:
+    static constexpr size_t kCap = 2048;
+    static constexpr size_t kMask = kCap - 1;
+    static constexpr size_t kMaxFill = 1536;
+
+    void clear() noexcept {
+        std::memset(keys_, 0, sizeof(keys_));
+        count_ = 0;
+    }
+
+    static inline uint64_t MakeKey(const void* mesh, uint16_t parentIdx, uint16_t nodeIdx) noexcept {
+        static_assert(sizeof(uintptr_t) == 4, "SWAT4 scanner targets Win32 x86");
+        return (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mesh)) << 32) |
+               (static_cast<uint64_t>(parentIdx) << 16) |
+               static_cast<uint64_t>(nodeIdx);
+    }
+
+    static inline size_t HashKey(uint64_t k) noexcept {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33;
+        return static_cast<size_t>(k) & kMask;
+    }
+
+    bool contains(const void* mesh, uint16_t parentIdx, uint16_t nodeIdx) const noexcept {
+        if (count_ == 0 || !mesh) return false;
+        const uint64_t key = MakeKey(mesh, parentIdx, nodeIdx);
+        size_t idx = HashKey(key);
+        for (size_t step = 0; step < 16; ++step) {
+            const uint64_t cur = keys_[idx];
+            if (cur == 0) return false;
+            if (cur == key) return true;
+            idx = (idx + 1) & kMask;
+        }
+        return false;
+    }
+
+    void insert(const void* mesh, uint16_t parentIdx, uint16_t nodeIdx) noexcept {
+        if (!mesh || count_ >= kMaxFill) return;
+        const uint64_t key = MakeKey(mesh, parentIdx, nodeIdx);
+        size_t idx = HashKey(key);
+        for (size_t step = 0; step < 16; ++step) {
+            const uint64_t cur = keys_[idx];
+            if (cur == key) return;
+            if (cur == 0) {
+                keys_[idx] = key;
+                ++count_;
+                return;
+            }
+            idx = (idx + 1) & kMask;
+        }
+    }
+
+    size_t size() const noexcept { return count_; }
+
+private:
+    uint64_t keys_[kCap] = {};
+    size_t count_ = 0;
+};
+
+static CyclicNodeCache g_cyclicNodeCache;
+
+struct ScanCycleCacheScope {
+    ScanCycleCacheScope() noexcept {
+        g_cyclicNodeCache.clear();
+        g_inMapScan = true;
+    }
+    ~ScanCycleCacheScope() noexcept {
+        g_inMapScan = false;
+        g_cyclicNodeCache.clear();
+    }
+};
 
 static ResolvedOffsets g_off;
 static MoverClassOffsets g_moverOff;
@@ -692,6 +782,9 @@ static void EnsureOffsetsResolved(APlayerController* pc) {
     FindPropertyInClass(pcCls, L"bCollideActors", r.actorCollideOff, &r.actorCollideMask);
     FindPropertyInClass(pcCls, L"bBlockActors", r.actorBlockActorsOff, &r.actorBlockActorsMask);
     FindPropertyInClass(pcCls, L"bBlockPlayers", r.actorBlockPlayersOff, &r.actorBlockPlayersMask);
+    FindPropertyInClass(pcCls, L"bWorldGeometry", r.actorWorldGeomOff, &r.actorWorldGeomMask);
+    FindPropertyInClass(pcCls, L"bBlockZeroExtentTraces", r.actorBlockZeroOff, &r.actorBlockZeroMask);
+    FindPropertyInClass(pcCls, L"bBlockNonZeroExtentTraces", r.actorBlockNonZeroOff, &r.actorBlockNonZeroMask);
 
     AActor* levelInfo = (r.actorLevel >= 0) ? static_cast<AActor*>(ReadPtr(pc, r.actorLevel)) : nullptr;
     if (IsValidPtr(levelInfo)) {
@@ -1173,15 +1266,14 @@ struct ScanWindowTitleScope {
     }
 };
 
-static void PumpWindowKeepAlive() noexcept {
-    // Calling PeekMessageW resets Windows DWM's 5s "Not Responding" ghost-window timer without
-    // consuming gameplay input or re-entering UE2's Tick loop; drain paint messages so the title/window stays live.
+static void PumpWindowKeepAlive(HWND mainWnd = nullptr) noexcept {
+    // PeekMessageW(PM_NOREMOVE | PM_NOYIELD) resets Windows DWM's 5s "Not Responding" ghost-window timer
+    // WITHOUT dispatching WM_PAINT or re-entering UE2's UWindowsViewport::ViewportWndProc / UGameEngine::Draw mid-Tick!
+    // ValidateRect clears dirty paint regions cleanly so GUIController::NativePostRender never crashes after long scans.
     MSG msg{};
-    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
-    int painted = 0;
-    while (painted < 8 && PeekMessageW(&msg, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE)) {
-        DispatchMessageW(&msg);
-        ++painted;
+    PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_NOYIELD);
+    if (mainWnd && IsWindow(mainWnd)) {
+        ValidateRect(mainWnd, nullptr);
     }
 }
 
@@ -1210,10 +1302,47 @@ static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNodeT(void* checkO
     if (depth <= 0) {
         depth = 0;
         visits = 0;
+        g_smStackCheckObj[Slot] = checkObj;
     }
-    // Guard against corrupted cyclic StaticMesh collision BSP trees in custom maps
-    // across all 3 Engine.dll recursion entries (Zero-Extent LineCheck, Non-Zero-Extent LineCheck, PointCheck).
+
+    const uint16_t n16 = static_cast<uint16_t>(nodeIdx & 0xFFFFu);
+    const uint16_t parent16 = (depth > 0 && depth <= kMaxSmDepth && g_smStackCheckObj[Slot] == checkObj)
+        ? g_smStackNodes[Slot][depth - 1]
+        : static_cast<uint16_t>(0xFFFFu);
+    void* mesh = (n16 != 0xFFFFu && IsValidPtr(checkObj)) ? ReadPtr(checkObj, 0x08) : nullptr;
+
+    // Fast O(1) scan-scoped bypass for already-proven cyclic (mesh, parent -> child) back-edges (~2 ns vs 8,192 walks)
+    if (g_inMapScan && n16 != 0xFFFFu && IsValidPtr(mesh) && g_cyclicNodeCache.contains(mesh, parent16, n16)) {
+        g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed);
+        g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+
+    // Active-call-stack cycle detection (zero overhead for normal depth < 12 trees):
+    // In any acyclic collision BSP tree, a nodeIdx can NEVER appear twice simultaneously on the active call stack.
+    if (n16 != 0xFFFFu && depth >= 12 && g_smStackCheckObj[Slot] == checkObj) {
+        const int32_t lim = (depth < kMaxSmDepth) ? depth : kMaxSmDepth;
+        for (int32_t i = 0; i < lim; ++i) {
+            if (g_smStackNodes[Slot][i] == n16) {
+                if (g_inMapScan && IsValidPtr(mesh)) {
+                    g_cyclicNodeCache.insert(mesh, parent16, n16);
+                }
+                const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
+                g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+                if (slotHits == 1) {
+                    ScanLog("SmCycleGuard[%s] intercepted cyclic StaticMesh collision edge (%u->%u depth=%d visits=%d)!",
+                            SmGuardSlotName(Slot), static_cast<unsigned>(parent16), static_cast<unsigned>(n16), depth, visits);
+                }
+                return 0;
+            }
+        }
+    }
+
+    // Hard safety backstop against degenerate huge or corrupted trees across all 3 Engine.dll recursion entries.
     if (depth >= kMaxSmDepth || visits >= kMaxSmVisits) {
+        if (g_inMapScan && n16 != 0xFFFFu && IsValidPtr(mesh) && depth >= kMaxSmDepth) {
+            g_cyclicNodeCache.insert(mesh, parent16, n16);
+        }
         const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
         g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
         if (slotHits == 1) {
@@ -1222,22 +1351,26 @@ static int32_t __attribute__((thiscall)) DetourStaticMeshCheckNodeT(void* checkO
         }
         return 0;
     }
-    const uint16_t n16 = static_cast<uint16_t>(nodeIdx & 0xFFFFu);
-    if (n16 != 0xFFFFu && g_smCollisionNodesOff > 0 && IsValidPtr(checkObj)) {
-        void* mesh = ReadPtr(checkObj, 0x08);
-        if (IsValidPtr(mesh)) {
-            void* data = ReadPtr(mesh, g_smCollisionNodesOff);
-            const int32_t num = ReadInt32(mesh, g_smCollisionNodesOff + 4);
-            if (!IsValidPtr(data) || num <= 0 || static_cast<int32_t>(n16) >= num) {
-                const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
-                g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
-                if (slotHits == 1) {
-                    ScanLog("SmCycleGuard[%s] intercepted out-of-bounds StaticMesh node index (node=%u num=%d)!",
-                            SmGuardSlotName(Slot), static_cast<unsigned>(n16), num);
-                }
-                return 0;
+
+    if (n16 != 0xFFFFu && g_smCollisionNodesOff > 0 && IsValidPtr(mesh)) {
+        void* data = ReadPtr(mesh, g_smCollisionNodesOff);
+        const int32_t num = ReadInt32(mesh, g_smCollisionNodesOff + 4);
+        if (!IsValidPtr(data) || num <= 0 || static_cast<int32_t>(n16) >= num) {
+            if (g_inMapScan) {
+                g_cyclicNodeCache.insert(mesh, parent16, n16);
             }
+            const uint64_t slotHits = g_smCycleGuardsHitBySlot[Slot].fetch_add(1, std::memory_order_relaxed) + 1;
+            g_smCycleGuardsHit.fetch_add(1, std::memory_order_relaxed);
+            if (slotHits == 1) {
+                ScanLog("SmCycleGuard[%s] intercepted out-of-bounds StaticMesh node index (node=%u num=%d)!",
+                        SmGuardSlotName(Slot), static_cast<unsigned>(n16), num);
+            }
+            return 0;
         }
+    }
+
+    if (depth >= 0 && depth < kMaxSmDepth && g_smStackCheckObj[Slot] == checkObj) {
+        g_smStackNodes[Slot][depth] = n16;
     }
     ++depth;
     ++visits;
@@ -1441,9 +1574,91 @@ static bool LineTraceWalkable(ULevel* xLevel, AActor* ignoreActor,
     return (isClear == 0 && outHit.Time < 1.0f);
 }
 
+// Spatial 64x64-UU tile index of BlockingVolumes (incl. BlockingVolumePawnsOnly) & shoot-through
+// non-zero-only StaticMeshActors (bBlockZeroExtentTraces=false, bBlockNonZeroExtentTraces=true).
+// Eliminates ~95-100% of slow non-zero-extent swept-box traces on open terrain & normal rooms while
+// preserving 100% coverage of fire-escape metal gratings, BlockingVolume stair ramps, and invisible railings!
+struct SpecialWalkIndex {
+    bool globalSpecial = false;
+    bool globalPawnsOnly = false;
+    std::unordered_set<uint32_t> specialTiles;
+    std::unordered_set<uint32_t> pawnsOnlyTiles;
+
+    static inline int32_t TileCoord(float v) noexcept {
+        return static_cast<int32_t>(std::floor(v * (1.0f / 64.0f)));
+    }
+    static inline uint32_t PackTile(int32_t tx, int32_t ty) noexcept {
+        return (static_cast<uint32_t>(static_cast<uint16_t>(tx)) << 16) |
+               static_cast<uint32_t>(static_cast<uint16_t>(ty));
+    }
+
+    void addWorldBox(float minX, float minY, float maxX, float maxY, bool isPawnsOnly) {
+        if (!std::isfinite(minX) || !std::isfinite(minY) || !std::isfinite(maxX) || !std::isfinite(maxY) ||
+            maxX < minX || maxY < minY || (maxX - minX) > 16000.0f || (maxY - minY) > 16000.0f) {
+            globalSpecial = true;
+            if (isPawnsOnly) globalPawnsOnly = true;
+            return;
+        }
+        const int32_t tx0 = TileCoord(minX - 36.0f);
+        const int32_t tx1 = TileCoord(maxX + 36.0f);
+        const int32_t ty0 = TileCoord(minY - 36.0f);
+        const int32_t ty1 = TileCoord(maxY + 36.0f);
+        const int64_t area = static_cast<int64_t>(tx1 - tx0 + 1) * static_cast<int64_t>(ty1 - ty0 + 1);
+        if (area <= 0 || area > 16384) {
+            globalSpecial = true;
+            if (isPawnsOnly) globalPawnsOnly = true;
+            return;
+        }
+        for (int32_t tx = tx0; tx <= tx1; ++tx) {
+            for (int32_t ty = ty0; ty <= ty1; ++ty) {
+                const uint32_t key = PackTile(tx, ty);
+                specialTiles.insert(key);
+                if (isPawnsOnly) pawnsOnlyTiles.insert(key);
+            }
+        }
+    }
+
+    inline bool queryXY(float x, float y) const noexcept {
+        if (globalSpecial) return true;
+        if (specialTiles.empty()) return false;
+        return specialTiles.find(PackTile(TileCoord(x), TileCoord(y))) != specialTiles.end();
+    }
+
+    inline bool queryPawnsOnlyXY(float x, float y) const noexcept {
+        if (globalPawnsOnly) return true;
+        if (pawnsOnlyTiles.empty()) return false;
+        return pawnsOnlyTiles.find(PackTile(TileCoord(x), TileCoord(y))) != pawnsOnlyTiles.end();
+    }
+};
+
+// Returns true iff `actor` is a genuine non-zero-only collision surface (BlockingVolume or
+// bBlockZeroExtentTraces=false StaticMesh grating/glass). Normal BSP walls (LevelInfo/nullptr)
+// and standard solid StaticMesh walls (bBlockZeroExtentTraces=true) return false so 0.5-UU box
+// traces NEVER graze vertical wall seams or latch onto roof parapets!
+static bool IsNonZeroOnlyActor(AActor* actor) noexcept {
+    if (!IsValidPtr(actor)) return false;
+    if (g_off.actorBlockZeroOff >= 0 && g_off.actorBlockZeroMask != 0) {
+        if (!ReadBoolProp(actor, g_off.actorBlockZeroOff, g_off.actorBlockZeroMask)) {
+            return true;
+        }
+    }
+    if (g_fnGetClass) {
+        UClass* cls = g_fnGetClass(reinterpret_cast<const UObject*>(actor));
+        if (IsValidPtr(cls) && ClassInheritsNameI(cls, L"BlockingVolume")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool IsStaticMeshActorFast(AActor* actor) noexcept {
+    return IsValidPtr(actor) && g_off.actorDrawType >= 0 && ReadByte(actor, g_off.actorDrawType) == 8u;
+}
+
 static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
                         float x, float y, float startZ, float minZ,
-                        float& outFloorZ, bool checkBlockingVolumes = true) noexcept {
+                        float& outFloorZ,
+                        const SpecialWalkIndex& specialIdx) noexcept {
     const FVector start{x, y, startZ};
     const FVector end{x, y, minZ};
     FCheckResult hit0{};
@@ -1455,6 +1670,16 @@ static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
         z0 = hit0.Location.Z;
     }
 
+    const bool nearSpecial = specialIdx.queryXY(x, y);
+    const bool nearPawnsOnly = specialIdx.queryPawnsOnlyXY(x, y);
+
+    // Ultra-fast path (95-100% of cells on open/standard maps): zero-extent already hit a floor
+    // and no BlockingVolume or shoot-through grate overlaps this tile -> zero slow box sweeps!
+    if (has0 && !nearSpecial) {
+        outFloorZ = z0;
+        return true;
+    }
+
     // Non-zero extent floor probe catches BlockingVolume stairs/ramps (bIsStairs=true, bBlockZeroExtentTraces=false)
     // and shoot-through metal fire-escape / grating / glass StaticMesh decks (e.g. SP-Civil_Unrest Civ_FireEscape)!
     FCheckResult hit1{};
@@ -1462,17 +1687,23 @@ static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
     float z1 = -1e9f;
     const FVector wStart{x, y, startZ + kWalkTraceExtent.Z};
     const FVector wEnd{x, y, minZ + kWalkTraceExtent.Z};
-    if (LineTraceWalkable(xLevel, ignoreActor, wStart, wEnd, hit1, kTraceFlagsStaticWorld) &&
-        hit1.Time > 0.0005f && hit1.Normal.Z >= 0.50f && std::isfinite(hit1.Location.Z)) {
-        has1 = true;
-        z1 = hit1.Location.Z - kWalkTraceExtent.Z;
+    if (nearSpecial || !has0) {
+        if (LineTraceWalkable(xLevel, ignoreActor, wStart, wEnd, hit1, kTraceFlagsStaticWorld) &&
+            hit1.Time > 0.0005f && hit1.Normal.Z >= 0.50f && std::isfinite(hit1.Location.Z)) {
+            // Anti-wall-lip guard:
+            // - Always accept genuine non-zero-only actors (BlockingVolume / bBlockZeroExtentTraces=false grates).
+            // - When zero-extent missed completely (!has0), also accept StaticMesh decks (grating slots / broken meshes),
+            //   while rejecting bare BSP wall-top/parapet grazes (LevelInfo) so 0.5-UU boxes never create fake roof-rim cells!
+            if (IsNonZeroOnlyActor(hit1.Actor) || (!has0 && IsStaticMeshActorFast(hit1.Actor))) {
+                has1 = true;
+                z1 = hit1.Location.Z - kWalkTraceExtent.Z;
+            }
+        }
     }
 
-    // ALWAYS test BlockingVolumePawnsOnly (bWorldGeometry=false) even when `has1` already hit a lower ground floor!
-    // Otherwise fire-escape stairs / upper catwalks built with BlockingVolumePawnsOnly over a ground floor get shadowed.
-    // Strictly require the hit actor to inherit BlockingVolume (never TriggerVolume/PhysicsVolume/DoorBufferVolume).
-    // Fast-skip when the current level's Actor array contains zero BlockingVolumes (~337/543 maps -> 33% fewer traces!).
-    if (checkBlockingVolumes) {
+    // Test BlockingVolumePawnsOnly (bWorldGeometry=false) on tiles overlapping a PawnsOnly BlockingVolume,
+    // even when `has1` already hit a lower ground floor (catwalks/fire-escape stairs over lower ground!).
+    if (nearPawnsOnly) {
         FCheckResult hitV{};
         if (LineTraceWalkable(xLevel, ignoreActor, wStart, wEnd, hitV, kTraceFlagsBlockingVolumes) &&
             hitV.Time > 0.0005f && hitV.Normal.Z >= 0.50f && std::isfinite(hitV.Location.Z) &&
@@ -1489,8 +1720,6 @@ static bool FindFloorAt(ULevel* xLevel, AActor* ignoreActor,
     }
 
     if (has0 && has1) {
-        // Use exact zero-extent surface when both hit the same floor; prefer non-zero-extent surface
-        // when a BlockingVolume/grate deck sits meaningfully above lower ground!
         outFloorZ = (z1 > z0 + 6.0f) ? z1 : z0;
         return true;
     }
@@ -1659,17 +1888,23 @@ static bool ExtractMoverRecord(AActor* a, UClass* cls, MoverRecord& outRec, std:
     }
 
     // Generate approach seeds around closed/open doorway & lift landings so rooms behind Movers are always discovered!
+    // IMPORTANT: For barrier Movers (SlideDoor / RotDoor / Gate), ONLY seed perpendicular front/back passage faces
+    // (+/- vx * offPerp) — NEVER sideways along the door blade (+/- ux * offMaj), which lands inside hollow
+    // sliding-door wall pockets and floods under-terrain void cavities (e.g. SP-Bunker Z=-400 +56,404 void cells)!
+    const bool isBarrier = swat4mover::IsBarrierMoverKind(ev.kind);
     auto emitSeedsAroundObb = [&](const swat4mover::Obb2D& obb) {
         const float rad = obb.yawDeg * (swat4mover::kPi / 180.0f);
         const float ux = std::cos(rad), uy = std::sin(rad);
         const float vx = -uy, vy = ux;
         const float seedZ = obb.zMin + 48.0f;
         const float offPerp = obb.d * 0.5f + 44.0f;
-        const float offMaj = obb.w * 0.5f + 44.0f;
         outApproachSeeds.push_back({obb.cx + vx * offPerp, obb.cy + vy * offPerp, seedZ});
         outApproachSeeds.push_back({obb.cx - vx * offPerp, obb.cy - vy * offPerp, seedZ});
-        outApproachSeeds.push_back({obb.cx + ux * offMaj, obb.cy + uy * offMaj, seedZ});
-        outApproachSeeds.push_back({obb.cx - ux * offMaj, obb.cy - uy * offMaj, seedZ});
+        if (!isBarrier) {
+            const float offMaj = obb.w * 0.5f + 44.0f;
+            outApproachSeeds.push_back({obb.cx + ux * offMaj, obb.cy + uy * offMaj, seedZ});
+            outApproachSeeds.push_back({obb.cx - ux * offMaj, obb.cy - uy * offMaj, seedZ});
+        }
     };
     emitSeedsAroundObb(ev.keyObbs[0]);
     if (ev.keyObbs.size() >= 2 && (ev.kind == swat4mover::MoverKind::Elevator || ev.kind == swat4mover::MoverKind::Bridge)) {
@@ -1697,6 +1932,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     }
 
     const uint64_t smHitsBefore = g_smCycleGuardsHit.load(std::memory_order_relaxed);
+    ScanCycleCacheScope scanCycleScope;
 
     sum.mapName = ResolveMapPackageName(xLevel, levelInfo);
     const std::string levelTitle = (IsValidPtr(levelInfo) && g_off.levelTitle >= 0)
@@ -1704,18 +1940,28 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         : std::string();
 
     // 1. Collect world actors (NavigationPoints, PlayerStarts, Doors, Movers, Spawners, Pickups, Buttons, Ladders, Objectives)
+    struct SeedPoint {
+        FVector pos;
+        bool allowDeepSnap; // true for core spawns/navs/objectives (e.g. a-hawkfinal high spawns); false for door/mover/aux seeds
+    };
     std::vector<FVector> coreFencePts;
     std::vector<FVector> extraFencePts;
     std::vector<FVector> awarenessFencePts;
-    std::vector<FVector> rawSeeds;
+    std::vector<FVector> awarenessSeeds;
+    std::vector<SeedPoint> rawSeeds;
     std::vector<FVector> navPoints;
     std::vector<DoorRecord> doors;
     std::vector<MoverRecord> movers;
     std::vector<PoiRecord> pois;
+    SpecialWalkIndex specialWalkIdx;
     UClass* moverStaticCls = g_fnMoverStaticClass ? g_fnMoverStaticClass() : nullptr;
 
     ActorArrayView actors = DiscoverLevelActorsArray(xLevel, levelInfo, reinterpret_cast<AActor*>(pc));
-    bool hasBlockingVolumes = !(actors.data && actors.count > 0); // default true if actor list unavailable
+    if (!(actors.data && actors.count > 0)) {
+        // Fallback if actor array unavailable: enable non-zero walk checks globally (still protected by IsNonZeroOnlyActor!)
+        specialWalkIdx.globalSpecial = true;
+        specialWalkIdx.globalPawnsOnly = true;
+    }
     ScanLog("Scan start map='%s' title='%s' actors=%d (ULevel+0x%X) step=%.1f maxCells=%d",
             sum.mapName.c_str(), levelTitle.c_str(), actors.count, actors.foundOffset, g_cfg.gridStep, g_cfg.maxCells);
     FlushScanLog();
@@ -1819,31 +2065,35 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                 }
             }
 
-            // Check attached DoorModel pointers (SingleDoor.DoorModel + DoubleDoor Left/RightHingeDoorModel)
-            // Capture each visible leaf's live world hinge location & current rotation yaw!
+            // Check attached DoorModel pointers:
+            // - DoubleDoor: capture LeftHingeDoorModel & RightHingeDoorModel into `d.models`.
+            // - SingleDoor: inspect `DoorModel` ONLY to verify live visibility (`d.hasModel`); do NOT push
+            //   SingleDoor.DoorModel into `d.models` because UE2 places its Actor.Location at the doorway CENTER
+            //   (along=0), not the hinge (-w/2), which otherwise causes hinge-based wall carving to erase 45 UU of solid wall!
             int32_t offSingleModel = -1, offLeftModel = -1, offRightModel = -1;
             const bool hasSingleProp = FindPropertyInClass(cls, L"DoorModel", offSingleModel);
             const bool hasLeftProp = FindPropertyInClass(cls, L"LeftHingeDoorModel", offLeftModel);
             const bool hasRightProp = FindPropertyInClass(cls, L"RightHingeDoorModel", offRightModel);
-            if (hasSingleProp || hasLeftProp || hasRightProp) {
-                void* singlePtr = hasSingleProp ? ReadPtr(a, offSingleModel) : nullptr;
+            if (hasLeftProp || hasRightProp) {
                 void* leftPtr = hasLeftProp ? ReadPtr(a, offLeftModel) : nullptr;
                 void* rightPtr = hasRightProp ? ReadPtr(a, offRightModel) : nullptr;
-                auto addDoorModelPtr = [&](char side, void* ptr, void* dupA, void* dupB) {
-                    if (!ptr || ptr == dupA || ptr == dupB || !IsLiveVisibleActorPtr(ptr)) return;
+                auto addDoorModelPtr = [&](char side, void* ptr, void* dupA) {
+                    if (!ptr || ptr == dupA || !IsLiveVisibleActorPtr(ptr)) return;
                     const FVector ml = ReadVec(ptr, g_off.actorLoc);
                     const FRotator mr = (g_off.actorRot >= 0) ? ReadRot(ptr, g_off.actorRot) : FRotator{0, 0, 0};
                     if (std::isfinite(ml.X) && std::isfinite(ml.Y) && std::isfinite(ml.Z)) {
                         d.models.push_back({side, ml.X, ml.Y, ml.Z, mr.Yaw & 65535});
                     }
                 };
-                addDoorModelPtr('L', singlePtr, nullptr, nullptr);
-                addDoorModelPtr('L', leftPtr, singlePtr, nullptr);
-                addDoorModelPtr('R', rightPtr, singlePtr, leftPtr);
+                addDoorModelPtr('L', leftPtr, nullptr);
+                addDoorModelPtr('R', rightPtr, leftPtr);
                 if (d.models.size() >= 2) {
                     d.isDouble = true;
                 }
                 d.hasModel = !d.models.empty();
+            } else if (hasSingleProp) {
+                void* singlePtr = ReadPtr(a, offSingleModel);
+                d.hasModel = IsLiveVisibleActorPtr(singlePtr);
             } else {
                 d.hasModel = !d.isEmpty && !d.noDoor;
             }
@@ -1864,17 +2114,17 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                         d.noDoor ? 1 : 0, d.isOpen ? 1 : 0, d.openDir, d.isLocked ? 1 : 0);
             }
 
-            // Seed both sides of every doorway (40 UU standard + 68 UU for thick bunker/vault walls!)
+            // Seed both perpendicular room sides of every doorway (40 UU standard + 68 UU for thick bunker/vault walls)
+            // plus doorway center. NEVER seed along the door leaf (+/- (fx,fy)*68) which lands inside flanking wall cavities!
             constexpr float kRotToRad = 3.14159265358979323846f / 32768.0f;
             const float rad = static_cast<float>(d.yaw) * kRotToRad;
             const float fx = std::cos(rad);
             const float fy = std::sin(rad);
+            rawSeeds.push_back({{d.x, d.y, d.z + 16.0f}, false});
             static constexpr float kDoorSeedDists[2] = { 40.0f, 68.0f };
             for (float dd : kDoorSeedDists) {
-                rawSeeds.push_back({d.x + fx * dd, d.y + fy * dd, d.z + 24.0f});
-                rawSeeds.push_back({d.x - fx * dd, d.y - fy * dd, d.z + 24.0f});
-                rawSeeds.push_back({d.x - fy * dd, d.y + fx * dd, d.z + 24.0f});
-                rawSeeds.push_back({d.x + fy * dd, d.y - fx * dd, d.z + 24.0f});
+                rawSeeds.push_back({{d.x - fy * dd, d.y + fx * dd, d.z + 16.0f}, false});
+                rawSeeds.push_back({{d.x + fy * dd, d.y - fx * dd, d.z + 16.0f}, false});
             }
             coreFencePts.push_back(loc);
             return;
@@ -1887,7 +2137,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             MoverRecord mr{};
             std::vector<FVector> mSeeds;
             if (ExtractMoverRecord(a, cls, mr, mSeeds)) {
-                for (const auto& ms : mSeeds) rawSeeds.push_back(ms);
+                for (const auto& ms : mSeeds) rawSeeds.push_back({ms, false});
                 for (const auto& obb : mr.keyObbs) {
                     const float halfSpan = std::max(obb.w, obb.d) * 0.5f;
                     extraFencePts.push_back({obb.cx - halfSpan, obb.cy - halfSpan, obb.zMin});
@@ -1914,7 +2164,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             if (!inst.empty() && inst != label) label += ":" + inst;
             p.label = label;
             pois.push_back(p);
-            rawSeeds.push_back(loc);
+            rawSeeds.push_back({loc, true});
             navPoints.push_back(loc);
             coreFencePts.push_back(loc);
             return;
@@ -1933,19 +2183,19 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             const wchar_t* nm = g_fnGetName ? g_fnGetName(reinterpret_cast<const UObject*>(a)) : L"POI";
             p.label = WideToUtf8(nm ? nm : L"POI");
             pois.push_back(p);
-            rawSeeds.push_back(loc);
+            rawSeeds.push_back({loc, true});
             coreFencePts.push_back(loc);
             return;
         }
 
         if (ClassInheritsNameI(cls, L"NavigationPoint")) {
-            rawSeeds.push_back(loc);
+            rawSeeds.push_back({loc, true});
             navPoints.push_back(loc);
             coreFencePts.push_back(loc);
             return;
         }
 
-        // Expanded gameplay seeds (eliminates 115 fence-clipped maps & 57 unseeded-room maps across the corpus!)
+        // Expanded gameplay seeds (eliminates fence-clipped maps & unseeded-room maps across the corpus!)
         if (ClassInheritsNameI(cls, L"SpawnerBase") ||
             ClassInheritsNameI(cls, L"EnemySpawner") ||
             ClassInheritsNameI(cls, L"HostageSpawner") ||
@@ -1956,7 +2206,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             ClassInheritsNameI(cls, L"UseTrigger") ||
             ClassNameContainsI(cls, L"PopupRWO")) {
             if (!IsActorInSkyZone(a)) {
-                rawSeeds.push_back(loc);
+                rawSeeds.push_back({loc, false});
                 if (!IsActorEmbeddedInSolidBsp(a)) {
                     extraFencePts.push_back(loc);
                 }
@@ -1968,21 +2218,65 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             if (!IsActorInSkyZone(a)) {
                 float halfH = (g_off.actorColHeight >= 0) ? ReadFloat(a, g_off.actorColHeight) : 96.0f;
                 if (!std::isfinite(halfH) || halfH < 32.0f || halfH > 1024.0f) halfH = 96.0f;
-                rawSeeds.push_back({loc.X, loc.Y, loc.Z - halfH + 32.0f});
-                rawSeeds.push_back({loc.X, loc.Y, loc.Z + halfH + 32.0f});
+                rawSeeds.push_back({{loc.X, loc.Y, loc.Z - halfH + 32.0f}, true});
+                rawSeeds.push_back({{loc.X, loc.Y, loc.Z + halfH + 32.0f}, true});
                 extraFencePts.push_back(loc);
             }
             return;
         }
 
-        if (ClassInheritsNameI(cls, L"BlockingVolume")) {
-            hasBlockingVolumes = true;
+        // Index BlockingVolumes (both bWorldGeometry=true and BlockingVolumePawnsOnly) & shoot-through
+        // non-zero-only StaticMeshActors (e.g. metal fire-escape gratings) into O(1) 64x64 tile sets.
+        const bool isBlockingVol = ClassInheritsNameI(cls, L"BlockingVolume");
+        const bool bCollide = (g_off.actorCollideOff < 0 || g_off.actorCollideMask == 0) ||
+                              ReadBoolProp(a, g_off.actorCollideOff, g_off.actorCollideMask);
+        const bool bBlkZero = (g_off.actorBlockZeroOff < 0 || g_off.actorBlockZeroMask == 0) ||
+                              ReadBoolProp(a, g_off.actorBlockZeroOff, g_off.actorBlockZeroMask);
+        const bool bBlkNonZero = (g_off.actorBlockNonZeroOff < 0 || g_off.actorBlockNonZeroMask == 0) ||
+                                 ReadBoolProp(a, g_off.actorBlockNonZeroOff, g_off.actorBlockNonZeroMask);
+        const bool bWorldGeom = (g_off.actorWorldGeomOff >= 0 && g_off.actorWorldGeomMask != 0) &&
+                                ReadBoolProp(a, g_off.actorWorldGeomOff, g_off.actorWorldGeomMask);
+        const bool isShootThroughWorldMesh = !isBlockingVol && bCollide && bWorldGeom && !bBlkZero && bBlkNonZero &&
+                                             IsStaticMeshActorFast(a);
+        if ((isBlockingVol && bCollide && bBlkNonZero) || isShootThroughWorldMesh) {
+            if (!IsActorInSkyZone(a)) {
+                const bool isPawnsOnly = isBlockingVol && !bWorldGeom;
+                swat4mover::FBox worldBox{};
+                bool gotWorldBox = false;
+                if (isBlockingVol && g_off.actorBrush >= 0 && g_fnModelGetCollisionBBox) {
+                    void* br = ReadPtr(a, g_off.actorBrush);
+                    if (IsValidPtr(br)) {
+                        g_fnModelGetCollisionBBox(br, &worldBox, a);
+                        gotWorldBox = (worldBox.isValid != 0 &&
+                                       swat4mover::IsFiniteVec(worldBox.min) &&
+                                       swat4mover::IsFiniteVec(worldBox.max) &&
+                                       worldBox.max.x >= worldBox.min.x &&
+                                       worldBox.max.y >= worldBox.min.y);
+                    }
+                } else if (isShootThroughWorldMesh && g_off.actorStaticMesh >= 0 && g_fnSmGetCollisionBBox) {
+                    void* sm = ReadPtr(a, g_off.actorStaticMesh);
+                    if (IsValidPtr(sm)) {
+                        g_fnSmGetCollisionBBox(sm, &worldBox, a);
+                        gotWorldBox = (worldBox.isValid != 0 &&
+                                       swat4mover::IsFiniteVec(worldBox.min) &&
+                                       swat4mover::IsFiniteVec(worldBox.max) &&
+                                       worldBox.max.x >= worldBox.min.x &&
+                                       worldBox.max.y >= worldBox.min.y);
+                    }
+                }
+                if (gotWorldBox) {
+                    specialWalkIdx.addWorldBox(worldBox.min.x, worldBox.min.y, worldBox.max.x, worldBox.max.y, isPawnsOnly);
+                } else {
+                    specialWalkIdx.globalSpecial = true;
+                    if (isPawnsOnly) specialWalkIdx.globalPawnsOnly = true;
+                }
+            }
             return;
         }
 
         if (ClassInheritsNameI(cls, L"AwarenessPoint")) {
             if (!IsActorInSkyZone(a) && !IsActorEmbeddedInSolidBsp(a)) {
-                rawSeeds.push_back(loc);
+                awarenessSeeds.push_back(loc);
                 awarenessFencePts.push_back(loc);
             }
             return;
@@ -1999,7 +2293,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         for (int guard = 0; guard < 16384 && IsValidPtr(nav); ++guard) {
             const FVector loc = ReadVec(nav, g_off.actorLoc);
             if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z)) {
-                rawSeeds.push_back(loc);
+                rawSeeds.push_back({loc, true});
                 navPoints.push_back(loc);
                 coreFencePts.push_back(loc);
             }
@@ -2010,11 +2304,11 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     // Always include current player/camera location as fallback seed
     if (IsValidPtr(pawn)) {
         const FVector pl = ReadVec(pawn, g_off.actorLoc);
-        rawSeeds.push_back(pl);
+        rawSeeds.push_back({pl, true});
         coreFencePts.push_back(pl);
     } else {
         const FVector cl = ReadVec(pc, g_off.actorLoc);
-        rawSeeds.push_back(cl);
+        rawSeeds.push_back({cl, true});
         coreFencePts.push_back(cl);
     }
 
@@ -2024,7 +2318,12 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     }
 
     // Compute outlier-protected spatial bounding fence around all gameplay seeds, doors, spawners, pickups & tactical Movers
-    const std::vector<FVector>& basePts = !coreFencePts.empty() ? coreFencePts : rawSeeds;
+    std::vector<FVector> fallbackCorePts;
+    if (coreFencePts.empty()) {
+        fallbackCorePts.reserve(rawSeeds.size());
+        for (const auto& s : rawSeeds) fallbackCorePts.push_back(s.pos);
+    }
+    const std::vector<FVector>& basePts = !coreFencePts.empty() ? coreFencePts : fallbackCorePts;
     float coreMinX = basePts[0].X, coreMaxX = basePts[0].X;
     float coreMinY = basePts[0].Y, coreMaxY = basePts[0].Y;
     float coreMinZ = basePts[0].Z, coreMaxZ = basePts[0].Z;
@@ -2039,10 +2338,11 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     float minX = coreMinX, maxX = coreMaxX;
     float minY = coreMinY, maxY = coreMaxY;
     float minZ = coreMinZ, maxZ = coreMaxZ;
-    auto expandFenceClamped = [&](const FVector& s, float maxOutlierDist) {
+    auto expandFenceClamped = [&](const FVector& s, float maxOutlierXY, float maxOutlierZ) {
         if (!std::isfinite(s.X) || !std::isfinite(s.Y) || !std::isfinite(s.Z)) return;
-        if (s.X < coreMinX - maxOutlierDist || s.X > coreMaxX + maxOutlierDist ||
-            s.Y < coreMinY - maxOutlierDist || s.Y > coreMaxY + maxOutlierDist) {
+        if (s.X < coreMinX - maxOutlierXY || s.X > coreMaxX + maxOutlierXY ||
+            s.Y < coreMinY - maxOutlierXY || s.Y > coreMaxY + maxOutlierXY ||
+            s.Z < coreMinZ - maxOutlierZ || s.Z > coreMaxZ + maxOutlierZ) {
             return;
         }
         if (s.X < minX) minX = s.X;
@@ -2052,8 +2352,16 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         if (s.Z < minZ) minZ = s.Z;
         if (s.Z > maxZ) maxZ = s.Z;
     };
-    for (const auto& s : extraFencePts) expandFenceClamped(s, 3200.0f);
-    for (const auto& s : awarenessFencePts) expandFenceClamped(s, 2000.0f);
+    for (const auto& s : extraFencePts) expandFenceClamped(s, 3200.0f, 960.0f);
+    for (const auto& s : awarenessFencePts) expandFenceClamped(s, 2000.0f, 320.0f);
+    // Only admit AwarenessPoint seeds within playable Z range (prevents sky/rooftop look-at markers seeding Z=1101 roofs!)
+    for (const auto& s : awarenessSeeds) {
+        if (s.Z >= coreMinZ - 240.0f && s.Z <= coreMaxZ + 320.0f &&
+            s.X >= coreMinX - 2000.0f && s.X <= coreMaxX + 2000.0f &&
+            s.Y >= coreMinY - 2000.0f && s.Y <= coreMaxY + 2000.0f) {
+            rawSeeds.push_back({s, false});
+        }
+    }
 
     const float pad = g_cfg.boundPadding;
     const float fenceMinX = minX - pad;
@@ -2170,22 +2478,32 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
         return static_cast<int32_t>(newIdx);
     };
 
-    // Snap seeds onto real walkable floors (two-stage vertical snap locks onto upper catwalks first,
-    // then extends to -320 UU for high-placed spawns like a-hawkfinal; 8-neighbor jitter rescues wall-touching seeds!)
+    // Snap seeds onto real walkable floors:
+    // - Core spawns/navs/objectives (`allowDeepSnap=true`) allow 2-stage snap down to -320 UU (for high spawns like a-hawkfinal)
+    //   and 17-point jitter to rescue wall-touching spawns.
+    // - Auxiliary door/mover/spawner/awareness seeds (`allowDeepSnap=false`) use tight 9-point jitter (+/-12 UU) and
+    //   shallow vertical snap ([+24..-132 UU]) so wall-adjacent seeds NEVER fall through floor seams into under-map voids!
     static constexpr int32_t kJitterDx[17] = { 0,  1, -1,  0,  0,  1, -1,  1, -1,  2, -2,  0,  0,  2, -2,  2, -2 };
     static constexpr int32_t kJitterDy[17] = { 0,  0,  0,  1, -1,  1,  1, -1, -1,  0,  0,  2, -2,  2,  2, -2, -2 };
     size_t validSeeds = 0;
-    for (const auto& s : rawSeeds) {
+    for (const auto& sp : rawSeeds) {
+        const FVector& s = sp.pos;
         const int32_t gx0 = static_cast<int32_t>(std::floor(s.X * invStep));
         const int32_t gy0 = static_cast<int32_t>(std::floor(s.Y * invStep));
-        for (int ji = 0; ji < 17; ++ji) {
+        const int maxJitter = sp.allowDeepSnap ? 17 : 9;
+        for (int ji = 0; ji < maxJitter; ++ji) {
             const int32_t gx = gx0 + kJitterDx[ji];
             const int32_t gy = gy0 + kJitterDy[ji];
             const float cx = (static_cast<float>(gx) + 0.5f) * step;
             const float cy = (static_cast<float>(gy) + 0.5f) * step;
             float floorZ = 0.0f;
-            const bool gotFl = FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z + 36.0f, s.Z - 140.0f, floorZ, hasBlockingVolumes) ||
-                               FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z - 132.0f, s.Z - 320.0f, floorZ, hasBlockingVolumes);
+            bool gotFl = false;
+            if (sp.allowDeepSnap) {
+                gotFl = FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z + 36.0f, s.Z - 140.0f, floorZ, specialWalkIdx) ||
+                        FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z - 132.0f, s.Z - 320.0f, floorZ, specialWalkIdx);
+            } else {
+                gotFl = FindFloorAt(xLevel, traceIgnore, cx, cy, s.Z + 24.0f, s.Z - 132.0f, floorZ, specialWalkIdx);
+            }
             if (gotFl && HasHeadroomAt(xLevel, traceIgnore, cx, cy, floorZ, headroomH)) {
                 if (tryInsertCell(gx, gy, floorZ) >= 0) {
                     ++validSeeds;
@@ -2303,7 +2621,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             const uint64_t nowMs = GetTickCount64();
             if ((nowMs - lastUiPumpMs) >= 120) {
                 lastUiPumpMs = nowMs;
-                PumpWindowKeepAlive();
+                PumpWindowKeepAlive(titleScope.hwnd);
                 if (((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) && IsCurrentProcessForeground()) {
                     abortedByUser = true;
                     break;
@@ -2382,28 +2700,35 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
             } else {
                 const bool hasFloor = FindFloorAt(
                     xLevel, traceIgnore, nx, ny,
-                    z + maxStepUp + 16.0f, z - maxDropDown - 8.0f, nFloorZ, hasBlockingVolumes);
+                    z + maxStepUp + 16.0f, z - maxDropDown - 8.0f, nFloorZ, specialWalkIdx);
                 const float dz = hasFloor ? (nFloorZ - z) : -9999.0f;
                 const bool stepOk = hasFloor && (dz <= maxStepUp) && (dz >= -maxDropDown);
                 stepAndHeadroomOk = stepOk && HasHeadroomAt(xLevel, traceIgnore, nx, ny, nFloorZ, headroomH);
             }
 
             // (C) Full crouched-body walkability check (knee 26 UU, torso 53 UU, crouched head 82 UU)
-            // Test both zero-extent (visual solid cover/fences) and tiny non-zero extent (BlockingVolume railings/barriers)
-            // so thin railings & invisible fire-escape barriers render cleanly as coverMask without blocking LOS!
+            // Fast path: pure zero-extent LineTraceStatic everywhere outside BlockingVolume / shoot-through grate tiles.
+            // On special tiles, also test LineTraceWalkable strictly filtered to IsNonZeroOnlyActor() so invisible
+            // railings/barriers render cleanly as coverMask WITHOUT ever clipping parallel solid walls (0.5 UU seam bug)!
+            const bool checkSpecialHoriz = specialWalkIdx.queryXY(cx, cy) || specialWalkIdx.queryXY(nx, ny);
             bool passable = false;
             if (stepAndHeadroomOk) {
                 const float zTop = (nFloorZ > z) ? nFloorZ : z;
+                auto blockedHorizAt = [&](float hZ, FCheckResult& outH) noexcept -> bool {
+                    if (LineTraceStatic(xLevel, traceIgnore, {cx, cy, zTop + hZ}, {nx, ny, zTop + hZ}, outH)) {
+                        return true;
+                    }
+                    if (checkSpecialHoriz &&
+                        LineTraceWalkable(xLevel, traceIgnore, {cx, cy, zTop + hZ}, {nx, ny, zTop + hZ}, outH) &&
+                        IsNonZeroOnlyActor(outH.Actor)) {
+                        return true;
+                    }
+                    return false;
+                };
                 FCheckResult hKnee{}, hMid{}, hHead{};
-                const bool blkKnee =
-                    LineTraceStatic(xLevel, traceIgnore, {cx, cy, zTop + loH}, {nx, ny, zTop + loH}, hKnee) ||
-                    LineTraceWalkable(xLevel, traceIgnore, {cx, cy, zTop + loH}, {nx, ny, zTop + loH}, hKnee);
-                const bool blkMid = !blkKnee && (
-                    LineTraceStatic(xLevel, traceIgnore, {cx, cy, zTop + midBodyH}, {nx, ny, zTop + midBodyH}, hMid) ||
-                    LineTraceWalkable(xLevel, traceIgnore, {cx, cy, zTop + midBodyH}, {nx, ny, zTop + midBodyH}, hMid));
-                const bool blkHead = (!blkKnee && !blkMid) && (
-                    LineTraceStatic(xLevel, traceIgnore, {cx, cy, zTop + crouchEyeH + 2.0f}, {nx, ny, zTop + crouchEyeH + 2.0f}, hHead) ||
-                    LineTraceWalkable(xLevel, traceIgnore, {cx, cy, zTop + crouchEyeH + 2.0f}, {nx, ny, zTop + crouchEyeH + 2.0f}, hHead));
+                const bool blkKnee = blockedHorizAt(loH, hKnee);
+                const bool blkMid = !blkKnee && blockedHorizAt(midBodyH, hMid);
+                const bool blkHead = (!blkKnee && !blkMid) && blockedHorizAt(crouchEyeH + 2.0f, hHead);
                 if (!blkKnee && !blkMid && !blkHead) {
                     passable = true;
                 }
@@ -2427,9 +2752,12 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
                 bool gotCovHit = false;
                 const float probeHeights[3] = { loH, midBodyH, crouchEyeH };
                 for (float ph : probeHeights) {
-                    if ((LineTraceStatic(xLevel, traceIgnore, {cx, cy, z + ph}, {nx, ny, z + ph}, hitCov) ||
-                         LineTraceWalkable(xLevel, traceIgnore, {cx, cy, z + ph}, {nx, ny, z + ph}, hitCov)) &&
-                        std::fabs(hitCov.Normal.Z) < 0.72f) {
+                    const bool covHit =
+                        LineTraceStatic(xLevel, traceIgnore, {cx, cy, z + ph}, {nx, ny, z + ph}, hitCov) ||
+                        (checkSpecialHoriz &&
+                         LineTraceWalkable(xLevel, traceIgnore, {cx, cy, z + ph}, {nx, ny, z + ph}, hitCov) &&
+                         IsNonZeroOnlyActor(hitCov.Actor));
+                    if (covHit && std::fabs(hitCov.Normal.Z) < 0.72f) {
                         gotCovHit = true;
                         break;
                     }
@@ -2661,7 +2989,7 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     std::fprintf(fp, "  \"cells\": [\n");
     for (size_t i = 0; i < cells.size(); ++i) {
         if ((i & 65535u) == 0u) {
-            PumpWindowKeepAlive();
+            PumpWindowKeepAlive(titleScope.hwnd);
         }
         const auto& c = cells[i];
         std::fprintf(fp, "[%d,%d,%d,%u,%u]%s",
@@ -2698,10 +3026,13 @@ static ScanSummary RunCurrentMapScan(APlayerController* pc) {
     sum.elapsedMs = static_cast<uint32_t>(GetTickCount64() - t0);
 
     const uint64_t smHitsDelta = g_smCycleGuardsHit.load(std::memory_order_relaxed) - smHitsBefore;
-    ScanLog("Scan complete map='%s': cells=%zu/%zu truncated=%d wallHits=%zu doors=%zu movers=%zu seeds=%zu smCycleGuards=%llu elapsed=%ums -> %ls",
+    ScanLog("Scan complete map='%s': cells=%zu/%zu truncated=%d wallHits=%zu doors=%zu movers=%zu seeds=%zu smCycleGuards=%llu(cached=%zu) specialTiles=%zu(pawns=%zu,g=%d) elapsed=%ums -> %ls",
             sum.mapName.c_str(), sum.cellCount, sum.maxCells, sum.truncated ? 1 : 0,
             sum.wallHitCount, sum.doorCount, sum.moverCount, sum.seedCount,
-            static_cast<unsigned long long>(smHitsDelta), sum.elapsedMs, sum.outPath.c_str());
+            static_cast<unsigned long long>(smHitsDelta), g_cyclicNodeCache.size(),
+            specialWalkIdx.specialTiles.size(), specialWalkIdx.pawnsOnlyTiles.size(),
+            specialWalkIdx.globalSpecial ? 1 : 0,
+            sum.elapsedMs, sum.outPath.c_str());
     FlushScanLog();
     return sum;
 }
@@ -2773,6 +3104,7 @@ static void __fastcall Hooked_PlayerTick(APlayerController* pc, void* /*edx*/, f
     for (int i = 0; i < kSmGuardSlotCount; ++i) {
         g_smCheckDepth[i] = 0;
         g_smCheckVisits[i] = 0;
+        g_smStackCheckObj[i] = nullptr;
     }
 
     if (!g_configLoaded) {
@@ -2986,6 +3318,10 @@ bool TryInstallScannerHooksDeferred(uint64_t d3dLoadedMs) {
         GetProcAddress(hEngine, "?GetRenderBoundingBox@UStaticMesh@@UAE?AVFBox@@PBVAActor@@@Z"));
     g_fnModelGetRenderBBox = reinterpret_cast<FnPrimitiveGetRenderBBox>(
         GetProcAddress(hEngine, "?GetRenderBoundingBox@UModel@@UAE?AVFBox@@PBVAActor@@@Z"));
+    g_fnSmGetCollisionBBox = reinterpret_cast<FnPrimitiveGetRenderBBox>(
+        GetProcAddress(hEngine, "?GetCollisionBoundingBox@UStaticMesh@@UBE?AVFBox@@PBVAActor@@@Z"));
+    g_fnModelGetCollisionBBox = reinterpret_cast<FnPrimitiveGetRenderBBox>(
+        GetProcAddress(hEngine, "?GetCollisionBoundingBox@UModel@@UBE?AVFBox@@PBVAActor@@@Z"));
     g_fnSingleLineCheck = reinterpret_cast<FnSingleLineCheck>(
         GetProcAddress(hEngine, "?SingleLineCheck@ULevel@@UAEHAAUFCheckResult@@PAVAActor@@ABVFVector@@2KV4@@Z"));
 

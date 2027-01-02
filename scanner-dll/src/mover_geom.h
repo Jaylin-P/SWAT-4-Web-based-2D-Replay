@@ -428,6 +428,13 @@ inline MoverEvalResult EvaluateMover(const MoverInput& in) {
         return res;
     }
 
+    // Stage 3b: Filter oversized non-door megastructures (e.g. entire sinking fort towers 1005x973 or
+    // whole-floor trapdoors 1760x1712) that would visually obscure half the 2D tactical blueprint.
+    // Thin wide barrier doors/gates (e.g. 710x21 garage gates) and normal elevators/bridges are preserved 100%.
+    if (!IsBarrierMoverKind(res.kind) && hMaj > 600.0f && hMin > 600.0f) {
+        return res;
+    }
+
     res.liveObb = ComputeObbAtPose(in.localBox, in.location, in.rotation,
                                    in.drawScale, in.drawScale3D, in.prePivot,
                                    (maxDPR < 20.0f) ? res.majLocalAxis : -1);

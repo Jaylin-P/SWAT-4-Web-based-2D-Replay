@@ -25,7 +25,7 @@ struct ScanConfig {
     float headroomHeight = 84.0f; // Min crouched body clearance (2 * CrouchHeight = 90 UU, with tight custom vent/doorway margin)
     float wallLookAhead = 200.0f; // Look-ahead distance (~2.8m) behind wall-hugging counters/stoves/trucks to verify true solid wall (UU)
     float floorLayerBin = 72.0f;  // Vertical bucket size for distinguishing stacked floors (UU)
-    float boundPadding = 384.0f;  // Padding outside seed/door/mover AABB (paired with expanded gameplay seeds + outlier guard)
+    float boundPadding = 256.0f;  // Padding outside seed/door/mover AABB (paired with expanded gameplay seeds + outlier guard)
     int maxCells = 10000000;      // Hard upper limit on visited cells per map (configurable 10k..10M)
 
     bool showHudHint = true;

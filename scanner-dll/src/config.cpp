@@ -140,7 +140,7 @@ ScanConfig LoadScanConfig(bool forceReload) {
     cfg.headroomHeight = ReadIniFloat(iniPath.c_str(), sec, L"HeadroomHeight", 84.0f, 64.0f, 136.0f);
     cfg.wallLookAhead = ReadIniFloat(iniPath.c_str(), sec, L"WallLookAhead", 200.0f, 24.0f, 400.0f);
     cfg.floorLayerBin = ReadIniFloat(iniPath.c_str(), sec, L"FloorLayerBin", 72.0f, 36.0f, 180.0f);
-    cfg.boundPadding = ReadIniFloat(iniPath.c_str(), sec, L"BoundPadding", 384.0f, 96.0f, 4096.0f);
+    cfg.boundPadding = ReadIniFloat(iniPath.c_str(), sec, L"BoundPadding", 256.0f, 96.0f, 4096.0f);
     cfg.maxCells = ReadIniInt(iniPath.c_str(), sec, L"MaxCells", 10000000, 10000, 10000000);
 
     cfg.showHudHint = ReadIniBool(iniPath.c_str(), sec, L"ShowHudHint", true);
