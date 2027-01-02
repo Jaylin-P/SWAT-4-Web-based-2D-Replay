@@ -1191,7 +1191,7 @@
               let dyaw = mrad - rad;
               while (dyaw > Math.PI) dyaw -= Math.PI * 2;
               while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-              if (Math.abs(dyaw) < 0.2) continue;
+              if (Math.abs(dyaw) < 0.2 || Math.abs(Math.abs(dyaw) - Math.PI) < 0.2) continue;
               const hx = d.x - uxD * (drawW * 0.5);
               const hy = d.y - uyD * (drawW * 0.5);
               modelLeaves.push({ x: hx, y: hy, ux: Math.cos(mrad), uy: Math.sin(mrad), len: leafLen });
@@ -1597,11 +1597,12 @@
     if (t === "mover_open" || t === "mover_close" || t === "mover_move") return 0;
     if (t === "door_open" || t === "door_close" || t === "door_breach" || t === "door_wedge" ||
         t === "door_unwedge" || t === "door_unlock" || t === "door_lock" ||
-        t === "door_c2_plant" || t === "door_c2_remove" || t === "door_detach") return 80;
+        t === "door_c2_plant" || t === "door_c2_remove" || t === "door_detach" ||
+        t === "briefcase_goal") return 80;
     if (t === "grenade_detonate" || t === "prop_explode" || t === "trap_trigger" || t === "trap_disarm" ||
         t === "bomb_defused" || t === "toolkit_start" || t === "toolkit_stop" || t === "laser_disable" ||
         t === "zone_disable" || t === "script_blast" || t === "pepper_cloud" ||
-        t === "briefcase_drop" || t === "briefcase_move" || t === "briefcase_goal" ||
+        t === "briefcase_drop" || t === "briefcase_move" ||
         t === "evidence_secure" || t === "evidence_destroy" || t === "evidence_reclaim" ||
         t === "evidence_secured" || t === "evidence_destroyed" || t === "evidence_reclaimed") return 16;
     return 64;
@@ -4105,6 +4106,7 @@
           d: Math.max(2, Number(m.d || 16)),
           key: Number(m.key || 0),
           interp: false,
+          dz: 0,
           open: Number(m.key || 0) > 0,
           hidden: false,
           openStartMs,
@@ -4113,12 +4115,14 @@
       }
       if (tMs <= tr[0].t) {
         const s0 = tr[0];
-        out.set(m.id, { ...s0, interp: false, openStartMs });
+        out.set(m.id, { ...s0, interp: false, dz: 0, openStartMs });
         continue;
       }
       const last = tr[tr.length - 1];
       if (tMs >= last.t) {
-        out.set(m.id, { ...last, interp: Boolean(last.interp && (tMs - last.t) <= 120), openStartMs });
+        const prev = tr.length >= 2 ? tr[tr.length - 2] : last;
+        const tailInterp = Boolean(last.interp && (tMs - last.t) <= 120);
+        out.set(m.id, { ...last, interp: tailInterp, dz: tailInterp ? (last.zMin - prev.zMin) : 0, openStartMs });
         continue;
       }
       let lo = 0, hi = tr.length - 1;
@@ -4129,7 +4133,7 @@
       const a = tr[lo], b = tr[hi];
       const dt = b.t - a.t;
       if (dt > 600 || dt <= 0) {
-        out.set(m.id, { ...a, interp: false, openStartMs });
+        out.set(m.id, { ...a, interp: false, dz: 0, openStartMs });
       } else {
         const u = Math.max(0, Math.min(1, (tMs - a.t) / dt));
         out.set(m.id, {
@@ -4142,6 +4146,7 @@
           d: a.d + (b.d - a.d) * u,
           key: u < 0.5 ? a.key : b.key,
           interp: Boolean(a.interp || b.interp),
+          dz: b.zMin - a.zMin,
           open: u < 0.5 ? a.open : b.open,
           hidden: u < 0.5 ? a.hidden : b.hidden,
           openStartMs,
@@ -5262,6 +5267,7 @@
           openStartMs: -1,
         };
         if (cur.hidden) continue;
+        if (!isZOnPlayableMap(cur.zMin) && !isZOnPlayableMap(cur.zMax)) continue;
         const kind = String(m.kind || "slide_door");
         const keys = Array.isArray(m.keys) ? m.keys : [];
         const k0 = (keys.length >= 1 && Array.isArray(keys[0]) && keys[0].length >= 7) ? keys[0] : null;
@@ -5298,8 +5304,9 @@
             ctx.restore();
             if (cur.interp) {
               const pt = worldToMapPx(cur.cx, cur.cy);
-              const refZ = k0 ? k0[2] : cur.zMin;
-              const goingUp = k1 ? (Math.abs(cur.zMin - k1[2]) < Math.abs(cur.zMin - refZ) ? (k1[2] >= refZ) : (refZ >= k1[2])) : true;
+              const goingUp = (typeof cur.dz === "number" && Math.abs(cur.dz) >= 0.01)
+                ? (cur.dz > 0)
+                : ((k0 && k1) ? (k1[2] >= k0[2]) : true);
               ctx.save();
               ctx.font = "bold 10px Consolas, sans-serif";
               ctx.fillStyle = "#bae6fd";
@@ -5345,7 +5352,8 @@
           if (!onThisFl) continue;
           // Draw alternate docked keyframe ghost when present
           const ghostKey = (cur.open && k0) ? k0 : ((!cur.open && k1) ? k1 : null);
-          if (ghostKey && (Math.hypot(ghostKey[0] - cur.cx, ghostKey[1] - cur.cy) > 10 || Math.abs(ghostKey[4] - cur.yaw) > 8)) {
+          const ghostYawDiff = ghostKey ? Math.abs((((ghostKey[4] - cur.yaw) % 360) + 540) % 360 - 180) : 0;
+          if (ghostKey && (Math.hypot(ghostKey[0] - cur.cx, ghostKey[1] - cur.cy) > 10 || ghostYawDiff > 8)) {
             ctx.save();
             const { wPx, hPx } = drawObbRect(ghostKey[0], ghostKey[1], ghostKey[5], ghostKey[6], ghostKey[4], 4 * dScaleM);
             ctx.setLineDash([3.5, 3]);
@@ -5377,23 +5385,27 @@
 
         // Barrier Movers: slide_door, rot_door, gate
         const isGate = (kind === "gate");
-        const onThisFl = isGate ? (homeFl === flIdx || curFl === flIdx) : (curFl === flIdx);
+        const sameHorizFl = (!isGate && k0 && Math.abs(cur.zMin - k0[2]) < 40);
+        const onThisFl = sameHorizFl ? (homeFl === flIdx) : (homeFl === flIdx || curFl === flIdx);
         if (!onThisFl) continue;
 
         const liftedHigh = isGate && k0 && (cur.zMin - k0[2]) >= 40;
         const isPassable = Boolean(cur.open || liftedHigh);
 
-        // Dynamic CS Gas / Smoke occlusion for closed electric doors & rolling gates
-        if (curFl === flIdx || homeFl === flIdx) {
-          const radM = (cur.yaw * Math.PI) / 180;
+        // Dynamic CS Gas / Smoke occlusion anchored strictly at closed doorway k0
+        // (keeps doorway sealed during initial slide and prevents ghost blockers at retracted pockets)
+        if (homeFl === flIdx) {
+          const refCx = k0 ? k0[0] : cur.cx;
+          const refCy = k0 ? k0[1] : cur.cy;
+          const refYaw = k0 ? k0[4] : cur.yaw;
+          const refW = k0 ? Math.max(4, Number(k0[5] || cur.w)) : cur.w;
+          const radM = (refYaw * Math.PI) / 180;
           const uxM = Math.cos(radM), uyM = Math.sin(radM);
-          const hwM = cur.w * 0.5;
-          const refCx = (isGate && k0) ? k0[0] : cur.cx;
-          const refCy = (isGate && k0) ? k0[1] : cur.cy;
+          const hwM = refW * 0.5;
           liveGasDoors.push({
             ax: refCx - uxM * hwM, ay: refCy - uyM * hwM,
             bx: refCx + uxM * hwM, by: refCy + uyM * hwM,
-            closed: !isPassable && !cur.interp,
+            closed: !isPassable,
             openStartMs: (isPassable && cur.openStartMs >= 0) ? cur.openStartMs : -1,
           });
         }
@@ -5442,7 +5454,7 @@
         }
 
         // Draw live metallic slab at exact OBB pose (moves smoothly frame-by-frame during 32Hz animation!)
-        if (curFl === flIdx || (isGate && homeFl === flIdx)) {
+        if (sameHorizFl ? (homeFl === flIdx) : (curFl === flIdx || (isGate && homeFl === flIdx))) {
           ctx.save();
           const { wPx, hPx } = drawObbRect(cur.cx, cur.cy, cur.w, cur.d, cur.yaw, 3.6 * dScaleM);
           ctx.fillStyle = cur.interp ? "#0c4a6e" : (isPassable ? "rgba(30, 58, 95, 0.62)" : "#1e3a5f");

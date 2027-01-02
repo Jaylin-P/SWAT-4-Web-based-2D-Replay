@@ -699,7 +699,7 @@ static std::string ReadUe2FStringSmartUtf8(const void* obj, int32_t offset) {
     if (!IsValidPtr(obj) || offset < 0) return {};
     FString fs{};
     std::memcpy(&fs, static_cast<const uint8_t*>(obj) + offset, sizeof(fs));
-    if (!IsValidPtr(fs.Data) || fs.ArrayNum <= 1 || fs.ArrayNum > 512) return {};
+    if (!IsValidPtr(fs.Data) || fs.ArrayNum <= 1 || fs.ArrayNum > 512 || fs.ArrayMax < fs.ArrayNum) return {};
     const size_t chars = static_cast<size_t>(fs.ArrayNum - 1);
     if (!IsReadableRange(fs.Data, chars * sizeof(wchar_t))) return {};
     std::wstring w(fs.Data, chars);
@@ -1682,11 +1682,14 @@ static std::unordered_map<UClass*, OwnClassFields> g_ownFieldCache;
 static std::unordered_map<UClass*, bool> g_isFuncClassCache;
 static std::unordered_map<UClass*, std::string> g_ammoNameCache;
 
+static void ClearPeNameCache() noexcept;
+
 static inline void ClearAllReflectionCaches() {
     g_clsCache.clear();
     g_ownFieldCache.clear();
     g_isFuncClassCache.clear();
     g_ammoNameCache.clear();
+    ClearPeNameCache();
     g_clsCacheEpoch = g_roundCacheEpoch;
 }
 
@@ -2884,6 +2887,7 @@ struct UnitLastSample {
     int32_t lastShoutSeed = -999999;
     int32_t lastShoutEffectIdx = -1;
     float lastComplyTimerStart = -1.0f;
+    int32_t lastComplySuppressUntilMs = -999999;
     // Live Melee / Melee-Taser & Non-Lethal Impact tracking (SP Career + MP PVE + MP PVP across all unit types!)
     uint8_t lastMeleeStatus = 0;
     bool stungIsMelee = false;
@@ -3133,7 +3137,12 @@ static HANDLE g_writeEvent = nullptr;
 static HANDLE g_writerThread = nullptr;
 static std::atomic<bool> g_writerStop{false};
 
-static void WriteRoundJsonToDisk(const RoundArchive& r) {
+static void WriteRoundJsonToDisk(RoundArchive& r) {
+    // Guarantee strictly monotonic event timestamps on ALL save paths (async writer, SP sync flush, exit flush)!
+    if (r.events.size() > 1) {
+        std::stable_sort(r.events.begin(), r.events.end(),
+                         [](const ReplayEvent& a, const ReplayEvent& b) { return a.tMs < b.tMs; });
+    }
     std::wstring outDir = ResolvePathRelativeToWorkDir(g_cfg.outputDir) + L"\\" +
         (g_cfg.instanceKey.empty() ? L"Default" : g_cfg.instanceKey);
     EnsureDirectoryTreeW(outDir);
@@ -3604,7 +3613,8 @@ static void WriteHealthJsonToDisk() {
     EnsureDirectoryTreeW(logDir);
     std::wstring finalPath = logDir + L"\\Swat4ReplayRec_" +
         (g_cfg.instanceKey.empty() ? L"Default" : g_cfg.instanceKey) + L"_health.json";
-    std::wstring tmpPath = finalPath + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    std::wstring tmpPath = finalPath + L"." + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetCurrentThreadId()) + L".tmp";
 
     FILE* fp = _wfopen(tmpPath.c_str(), L"wb");
     if (!fp) return;
@@ -3744,9 +3754,12 @@ static void EnqueueRoundArchive(std::unique_ptr<RoundArchive> arch) {
 }
 
 static WinLock g_sessionLock;
+static std::atomic<bool> g_everInitialized{false};
 static std::atomic<bool> g_recShuttingDown{false};
 static std::atomic<bool> g_exitFlushDone{false};
+static std::atomic<bool> g_hasFlyingProjHint{false};
 static uint64_t g_levelTickSeq = 0;
+static uint64_t g_pendingProfTicks = 0;
 
 // ============================================================================
 // Live Recording Session State (Main Server Thread Only)
@@ -3827,6 +3840,7 @@ struct ActiveSession {
     int32_t nextSpectatorSeq = 1;
     std::unordered_map<std::string, int32_t> lastFireEventMs;
     std::unordered_map<std::string, uint64_t> lastPeFireTickSeq;
+    uint64_t lastSampleTickSeq = 0;
     std::unordered_map<std::string, int32_t> lastTaserFireMs;
     std::unordered_map<std::string, int32_t> lastShoutMs;
     std::unordered_map<UObject*, std::unordered_set<uint64_t>> procSeenVictims;
@@ -3895,7 +3909,12 @@ struct ActiveSession {
     bool vipExtractEmitted = false;
     bool briefcaseGoalEmitted = false;
     // Reusable per-tick scratch buffers (eliminates ~115,000 alloc/free cycles/hour & prevents VEH longjmp leaks!)
-    std::vector<AActor*> scratchInterestingActors;
+    struct InterestingActorRef {
+        AActor* actor = nullptr;
+        UClass* cls = nullptr;
+        const ClassOffsets* co = nullptr;
+    };
+    std::vector<InterestingActorRef> scratchInterestingActors;
     std::unordered_set<uint64_t> scratchSeenProjs;
     std::unordered_set<uint64_t> scratchSeenEvidence;
     std::unordered_set<AActor*> scratchSeenUnitPtrs;
@@ -4215,6 +4234,8 @@ static void BeginNewRound(ULevel* level, AActor* levelInfo, const std::string& m
     g_sess.lastGameModeNameIdx = -1;
     g_sess.lastFireEventMs.clear();
     g_sess.lastPeFireTickSeq.clear();
+    g_sess.lastSampleTickSeq = 0;
+    g_hasFlyingProjHint.store(false, std::memory_order_relaxed);
     g_sess.lastTaserFireMs.clear();
     g_sess.lastShoutMs.clear();
     g_sess.procSeenVictims.clear();
@@ -6252,24 +6273,39 @@ static void ReadShooterAim3D(AActor* shooter, const ClassOffsets& oco, float fal
         // NOT Pawn.EyeHeight (+56..+64 UU)! Using EyeHeight creates 24-32 UU vertical muzzle parallax on close shots.
         outEyeHeight = crouched ? 8.0f : 32.0f;
 
-        // SwatAI aim direction lives in LastAimRotator -> AnimAimRotator (both Pitch AND Yaw! Pawn.Rotation torso
-        // lags up to 48 deg behind weapon aim while turning/strafing).
-        bool gotAiRot = false;
-        auto tryAiRot = [&](int32_t off) {
-            if (gotAiRot || off < 0) return;
-            const FRotator r = ReadRot(shooter, off);
-            if (r.Pitch == 0 && r.Yaw == 0 && r.Roll == 0) return;
-            const float p = SignedUe2AngleDeg(r.Pitch);
-            const float y = static_cast<float>(r.Yaw & 65535) * (360.0f / 65536.0f);
-            if (std::isfinite(p) && std::fabs(p) <= 95.0f && std::isfinite(y)) {
-                outPitchDeg = std::max(-89.0f, std::min(89.0f, p));
-                outYawDeg = y;
-                gotAiRot = true;
+        // SwatAI combat aiming uses AimAtActor (CurrentWeaponTarget) / AimAtPoint; LastAimRotator & AnimAimRotator
+        // are NOT updated during AimAtActor combat and can remain frozen at stale patrol angles!
+        // 1. Primary authoritative live aim: vector from shooter GripRHand to CurrentWeaponTarget.
+        bool gotAiPitch = false;
+        if (oco.offCurrentWeaponTarget >= 0 && g_fnGetClass) {
+            AActor* tgt = static_cast<AActor*>(ReadPtr(shooter, oco.offCurrentWeaponTarget));
+            if (IsValidPtr(tgt)) {
+                UClass* tcls = g_fnGetClass(reinterpret_cast<const UObject*>(tgt));
+                if (IsValidPtr(tcls)) {
+                    const auto& tco = GetClassOffsets(tcls);
+                    if (IsActorLive(tgt, tco)) {
+                        const FVector sloc = ReadVec(shooter, oco.offLoc);
+                        const FVector tloc = ReadVec(tgt, tco.offLoc);
+                        const float dx = tloc.X - sloc.X;
+                        const float dy = tloc.Y - sloc.Y;
+                        const float dz = (tloc.Z + 24.0f) - (sloc.Z + outEyeHeight);
+                        const float dxy = std::hypot(dx, dy);
+                        if (std::isfinite(dxy) && dxy >= 8.0f && dxy <= 8000.0f && std::isfinite(dz)) {
+                            float tyaw = std::atan2(dy, dx) * (180.0f / 3.14159265358979323846f);
+                            if (tyaw < 0.0f) tyaw += 360.0f;
+                            const float tpitch = std::atan2(dz, dxy) * (180.0f / 3.14159265358979323846f);
+                            if (std::isfinite(tyaw) && std::isfinite(tpitch)) {
+                                outYawDeg = tyaw;
+                                outPitchDeg = std::max(-89.0f, std::min(89.0f, tpitch));
+                                gotAiPitch = true;
+                            }
+                        }
+                    }
+                }
             }
-        };
-        tryAiRot(oco.offLastAimRot);
-        tryAiRot(oco.offAnimAimRot);
-        if (!gotAiRot && oco.offController >= 0 && g_fnGetClass) {
+        }
+        // 2. Fallback: Controller.Rotation Pitch (preserving live Pawn.Rotation.Yaw unless Controller Yaw is consistent)
+        if (!gotAiPitch && oco.offController >= 0 && g_fnGetClass) {
             AActor* ctrl = static_cast<AActor*>(ReadPtr(shooter, oco.offController));
             if (IsValidPtr(ctrl)) {
                 UClass* ccls = g_fnGetClass(reinterpret_cast<const UObject*>(ctrl));
@@ -6278,15 +6314,24 @@ static void ReadShooterAim3D(AActor* shooter, const ClassOffsets& oco, float fal
                     if (cco.offRot >= 0) {
                         const FRotator cr = ReadRot(ctrl, cco.offRot);
                         const float cp = SignedUe2AngleDeg(cr.Pitch);
-                        const float cy = static_cast<float>(cr.Yaw & 65535) * (360.0f / 65536.0f);
-                        if (std::isfinite(cp) && std::fabs(cp) <= 95.0f) outPitchDeg = std::max(-89.0f, std::min(89.0f, cp));
-                        if (std::isfinite(cy)) outYawDeg = cy;
-                        gotAiRot = true;
+                        if (std::isfinite(cp) && std::fabs(cp) <= 95.0f) {
+                            outPitchDeg = std::max(-89.0f, std::min(89.0f, cp));
+                            gotAiPitch = true;
+                        }
                     }
                 }
             }
         }
-        if (!gotAiRot && oco.offRot >= 0) {
+        // 3. Last-resort pitch-only fallback (NEVER overwrite live Pawn.Rotation.Yaw with stale AnimAimRotator/LastAimRotator!)
+        if (!gotAiPitch && oco.offAnimAimRot >= 0) {
+            const FRotator r = ReadRot(shooter, oco.offAnimAimRot);
+            const float p = SignedUe2AngleDeg(r.Pitch);
+            if ((r.Pitch != 0 || r.Yaw != 0) && std::isfinite(p) && std::fabs(p) <= 95.0f) {
+                outPitchDeg = std::max(-89.0f, std::min(89.0f, p));
+                gotAiPitch = true;
+            }
+        }
+        if (!gotAiPitch && oco.offRot >= 0) {
             const FRotator pr = ReadRot(shooter, oco.offRot);
             const float pp = SignedUe2AngleDeg(pr.Pitch);
             if (std::isfinite(pp) && std::fabs(pp) <= 95.0f) outPitchDeg = std::max(-89.0f, std::min(89.0f, pp));
@@ -6840,16 +6885,19 @@ static bool TryBuildBulletPathFromAmmoImpacts(ULevel* level, const std::string& 
         const FVector& bp = pts[bestIdx];
         const float bvx = bp.X - muzzle.X, bvy = bp.Y - muzzle.Y, bvz = bp.Z - muzzle.Z;
         const float bvl = vecLen(bvx, bvy, bvz);
-        // Only emit penetration (tag=1) when another pellet impact lies STRICTLY collinearly behind bp (> 0.9990, ~2.5 deg)!
+        // Emit penetration (tag=1) when another pellet impact lies collinearly behind bp within bounded muzzle parallax
+        // (~2.6 deg far, up to ~8 deg at close range to account for AI GripRHand / lean parallax without catching ricochets).
         int farIdx = -1;
         float farD = bvl;
         if (bvl > 6.0f) {
+            const float mpUncertUU = isAiShooter ? 20.0f : 12.0f;
+            const float mpColCos = std::cos(std::min(0.14f, std::atan2(mpUncertUU, std::max(bvl, 40.0f)) + 0.045f));
             const float ux = bvx / bvl, uy = bvy / bvl, uz = bvz / bvl;
             for (size_t i = 0; i < pts.size(); ++i) {
                 if (i == bestIdx) continue;
                 const float ex = pts[i].X - bp.X, ey = pts[i].Y - bp.Y, ez = pts[i].Z - bp.Z;
                 const float el = vecLen(ex, ey, ez);
-                if (el > 40.0f && ((ex * ux + ey * uy + ez * uz) / el) > 0.9990f && (bvl + el) > farD) {
+                if (el > 40.0f && ((ex * ux + ey * uy + ez * uz) / el) > mpColCos && (bvl + el) > farD) {
                     farD = bvl + el;
                     farIdx = static_cast<int>(i);
                 }
@@ -9802,14 +9850,17 @@ static FVector ComputeLeanedFireOrigin(ULevel* level, AActor* shooter, const Cla
     }
     if (dir == 0 && oco.offLWS >= 0) {
         const uint8_t lws = ReadByte(shooter, oco.offLWS);
-        if (lws == 1u || lws == 2u) {
-            dir = (lws == 1u) ? -1 : 1;
-            float frac = 1.0f;
+        // SwatPlayer.LWS: 1=Lean_Left, 2=Lean_Right, 3=Lean_UnLeft, 4=Lean_UnRight; LWSrollrate is int32 in [-2500, +2500]
+        if (lws == 1u || lws == 2u || lws == 3u || lws == 4u) {
+            dir = (lws == 1u || lws == 3u) ? -1 : 1;
+            float frac = (lws == 1u || lws == 2u) ? 1.0f : 0.0f;
             if (oco.offLwsRollRate >= 0) {
-                const float rr = ReadFloat(shooter, oco.offLwsRollRate);
-                if (std::isfinite(rr)) frac = std::clamp(std::fabs(rr) / 168.0f, 0.0f, 1.0f);
+                const int32_t rr = ReadInt32(shooter, oco.offLwsRollRate);
+                if (std::abs(rr) <= 4000) {
+                    frac = std::clamp(std::fabs(static_cast<float>(rr)) / 2500.0f, 0.0f, 1.0f);
+                }
             }
-            dist = 14.88f * frac; // Exact engine Q/E small lean lateral shift (2500 / 168.0 = 14.88 UU max)
+            dist = 14.88f * frac; // Exact engine Q/E small lean lateral shift (|LWSrollrate| / 168.0 = 14.88 UU max)
         }
     }
     if (dir == 0 || dist < 1.0f) return loc;
@@ -9878,8 +9929,10 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
                                   const FVector* explicitStart = nullptr, const FVector* explicitEnd = nullptr,
                                   std::vector<FVector>* outRawImpacts = nullptr,
                                   const FVector* authoritativeTaserHit = nullptr,
-                                  AActor* knownTaserVictim = nullptr) {
+                                  AActor* knownTaserVictim = nullptr,
+                                  bool* outPairedEarlyCloud = nullptr) {
     if (outRawImpacts) outRawImpacts->clear();
+    if (outPairedEarlyCloud) *outPairedEarlyCloud = false;
     float pitchDeg = 0.0f, yawDeg = fallbackYawDeg, eyeH = 56.0f;
     ReadShooterAim3D(shooter, oco, fallbackYawDeg, pitchDeg, yawDeg, eyeH);
     const FVector loc = ComputeLeanedFireOrigin(level, shooter, oco, rawLoc, eyeH, yawDeg);
@@ -10007,6 +10060,7 @@ static ReplayEvent BuildFireEvent(ULevel* level, AActor* shooter, const ClassOff
                     fev.blastPoly.clear();
                     fev.hasEnd = true;
                     pairedEarlyCloud = true;
+                    if (outPairedEarlyCloud) *outPairedEarlyCloud = true;
                 }
             }
         }
@@ -11925,15 +11979,11 @@ static void SampleWorldTick(ULevel* level) {
         bool hasLivePawn = false;
         bool effectiveSpectator = false;
     };
-    struct InterestingActorRef {
-        AActor* actor = nullptr;
-        UClass* cls = nullptr;
-        const ClassOffsets* co = nullptr;
-    };
     std::vector<LiveHumanInfo> liveHumanInfos;
     std::vector<ConnectedPcInfo> connectedPcs;
-    std::vector<InterestingActorRef> interestingActors;
-    interestingActors.reserve(256);
+    auto& interestingActors = g_sess.scratchInterestingActors;
+    interestingActors.clear();
+    if (interestingActors.capacity() < 256) interestingActors.reserve(256);
     int32_t curAliveHumanPlayers = 0;
     int32_t curConnectedHumanPlayers = 0;
     for (int32_t i = 1; i < actors.count; ++i) {
@@ -13516,7 +13566,9 @@ static void SampleWorldTick(ULevel* level) {
                                             g_sess.lastLevelTimeSec > 0.01f &&
                                             std::fabs(g_sess.lastLevelTimeSec - startSec) < 0.75f) {
                                             ls.lastComplyTimerStart = startSec;
-                                            EmitOfficerShout(a, nullptr, false, tMs);
+                                            if (tMs >= ls.lastComplySuppressUntilMs) {
+                                                EmitOfficerShout(a, nullptr, false, tMs);
+                                            }
                                         }
                                     }
                                 }
@@ -13761,16 +13813,20 @@ static void SampleWorldTick(ULevel* level) {
                     const bool sniperReloadEdge = (co.isSniperPawn && sameLastWeapon &&
                                                    curSniperReloading && !ls.sniperReloadingPrev);
                     const int32_t minGap = (effGadget == "pepper_spray") ? 450 : (co.isSniperPawn ? 120 : 16);
-                    const bool peAlreadyFiredThisTick = (g_sess.lastPeFireTickSeq[um.id] == g_levelTickSeq && g_levelTickSeq > 0);
+                    const uint64_t lastPeSeq = g_sess.lastPeFireTickSeq[um.id];
+                    const bool peAlreadyFiredSinceLastSample =
+                        (lastPeSeq > g_sess.lastSampleTickSeq && lastPeSeq <= g_levelTickSeq && g_levelTickSeq > 0);
                     const bool sprayUse = (effGadget == "pepper_spray" && curUsing &&
                                            (g_sess.lastFireEventMs[um.id] == 0 || (tMs - g_sess.lastFireEventMs[um.id]) >= minGap));
-                    if (!peAlreadyFiredThisTick && (nftFired || ammoSpent || sprayUse || sniperImpactPending || sniperReloadEdge)) {
+                    if (!peAlreadyFiredSinceLastSample && (nftFired || ammoSpent || sprayUse || sniperImpactPending || sniperReloadEdge)) {
                         int32_t& lastFms = g_sess.lastFireEventMs[um.id];
                         if (lastFms == 0 || (tMs - lastFms) >= minGap) {
                             const std::string fireGadget = co.isSniperPawn ? "sniper" : effGadget;
                             std::vector<FVector> rawImpacts;
+                            bool pairedEarlyCloud = false;
                             ReplayEvent fev = BuildFireEvent(level, a, co, um.id, loc, yawDeg, activeItemPtr, wco,
-                                                             activeWeapon, fireGadget, tMs, nullptr, nullptr, &rawImpacts);
+                                                             activeWeapon, fireGadget, tMs, nullptr, nullptr, &rawImpacts,
+                                                             nullptr, nullptr, &pairedEarlyCloud);
                             if (!fev.type.empty()) {
                                 lastFms = tMs;
                                 const size_t evIdx = g_sess.arch->events.size();
@@ -13778,7 +13834,7 @@ static void SampleWorldTick(ULevel* level) {
                                 RecordNonLethalShotIfNeeded(tMs, um.id, activeItemPtr, wco, activeWeapon, fireGadget,
                                                             fev, rawImpacts, curAmmoClsName, curAmmoFriendly);
                                 g_sess.arch->events.push_back(std::move(fev));
-                                if (isPb) {
+                                if (isPb && !pairedEarlyCloud) {
                                     auto& q = g_sess.pendingPepperFireIdx[um.id];
                                     q.push_back(evIdx);
                                     while (q.size() > 24) q.pop_front();
@@ -14823,13 +14879,35 @@ static void SampleWorldTick(ULevel* level) {
             } else {
                 const std::string prevHolderId = g_sess.briefcaseHolderId;
                 if (curHolderId != prevHolderId) {
-                    // Clear stale bit 4096 on the previous carrier on the exact drop/handoff tick!
+                    // Clear stale bit 4096 on the previous carrier on the exact drop/handoff tick
+                    // (including stationary droppers omitted from delta frame.units!).
                     if (!prevHolderId.empty()) {
+                        bool patchedDropper = false;
                         for (auto& fu : frame.units) {
-                            if (fu.id == prevHolderId) { fu.flags &= ~4096u; break; }
+                            if (fu.id == prevHolderId) {
+                                fu.flags &= ~4096u;
+                                patchedDropper = true;
+                                break;
+                            }
                         }
                         auto puit = g_sess.unitLast.find(prevHolderId);
-                        if (puit != g_sess.unitLast.end()) puit->second.flags &= ~4096u;
+                        if (puit != g_sess.unitLast.end()) {
+                            const uint32_t clearedFlags = (puit->second.flags & ~4096u);
+                            if (!patchedDropper && puit->second.hasSample && (puit->second.flags & 4096u) != 0) {
+                                FrameUnitSample ds{};
+                                ds.id = prevHolderId;
+                                ds.x = puit->second.x; ds.y = puit->second.y; ds.z = puit->second.z;
+                                ds.yawDeg = puit->second.yawDeg;
+                                ds.hp = puit->second.hp;
+                                ds.flags = clearedFlags;
+                                ds.stunMask = puit->second.stunMask;
+                                ds.weapon = puit->second.weapon;
+                                ds.ammo = puit->second.ammo;
+                                frame.units.push_back(std::move(ds));
+                                puit->second.lastSampleMs = tMs;
+                            }
+                            puit->second.flags = clearedFlags;
+                        }
                         ReplayEvent dev{};
                         dev.tMs = tMs; dev.type = "briefcase_drop"; dev.actorId = prevHolderId;
                         dev.x = bLoc.X; dev.y = bLoc.Y; dev.z = bLoc.Z;
@@ -15617,6 +15695,16 @@ static void SampleWorldTick(ULevel* level) {
         g_sess.arch->frames.push_back(std::move(frame));
     }
     g_sess.arch->durationMs = tMs;
+    g_sess.lastSampleTickSeq = g_levelTickSeq;
+    {
+        bool anyFlying = false;
+        if (g_cfg.recordGadgets && g_sess.arch) {
+            for (const auto& pr : g_sess.arch->projectiles) {
+                if (pr.active && pr.detonateMs < 0 && pr.kind != "lightstick") { anyFlying = true; break; }
+            }
+        }
+        g_hasFlyingProjHint.store(anyFlying, std::memory_order_relaxed);
+    }
 
     if (finalizeMpRoundAfterSample && g_sess.arch && g_sess.clockAnchored) {
         const float tailSec = (g_sess.mpEndTailStartQpc != 0)
@@ -15686,6 +15774,7 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
             RecLog("Warning: auto-healed g_inRecorder after upstream SEH unwind");
         }
     }
+    ++g_levelTickSeq;
     if (g_origLevelTick) {
         g_origLevelTick(self, tickType, deltaSeconds);
     }
@@ -15697,7 +15786,6 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
     if (g_recShuttingDown.load(std::memory_order_acquire)) return;
     if (g_inRecorder) return;
     if (self == g_sess.entryLevel) return;
-    ++g_levelTickSeq;
 
     const int32_t bState = g_breakerState.load(std::memory_order_acquire);
     if (bState != kBreakerClosed) {
@@ -15732,15 +15820,17 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
         }
     }
 
-    if (g_sess.clockAnchored && g_sess.arch) {
-        g_sess.arch->profTicks++;
-    }
+    ++g_pendingProfTicks;
 
     // Check LevelInfo.bLevelChange on EVERY tick BEFORE the 32Hz sample gate so 128-tick servers
     // never skip the teardown tick between 32Hz samples and never leave stale pointers across LoadMap.
     if (g_sess.level != nullptr && self == g_sess.level && !g_sess.levelUnloaded && IsCurrentLevelChanging()) {
         WinLockGuard slk(g_sessionLock);
         if (g_recShuttingDown.load(std::memory_order_acquire)) return;
+        if (g_sess.clockAnchored && g_sess.arch) {
+            g_sess.arch->profTicks += g_pendingProfTicks;
+        }
+        g_pendingProfTicks = 0;
         volatile uint32_t guardMark = 0;
         g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
         g_inRecorder = true;
@@ -15753,13 +15843,13 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
     }
 
     // Ultra-fast 128-tick entry gate BEFORE GuardedRun / DiscoverLevelActors / VirtualQuery / ResolveMapPackageName:
-    // Non-sample ticks exit in ~20 ns with zero syscalls and zero heap allocations!
+    // Non-sample ticks exit in ~20 ns with zero syscalls, zero heap allocations, and zero unlocked g_sess.arch reads!
     const int64_t nowQpc = QpcNow();
     bool dueFull = (g_sess.lastSampleQpc == 0 || (g_sess.level != nullptr && g_sess.level != self));
     bool dueFast = false;
     bool dueProjOnly = false;
     if (!dueFull) {
-        if (g_sess.forceFinalSampleTick && g_sess.clockAnchored && g_sess.arch) {
+        if (g_sess.forceFinalSampleTick && g_sess.clockAnchored) {
             g_sess.forceFinalSampleTick = false;
             dueFull = true;
         }
@@ -15778,14 +15868,9 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
             if (g_cfg.sampleHz < 24.0f &&
                 (g_sess.lastFastPollQpc == 0 || QpcUs(nowQpc - g_sess.lastFastPollQpc) >= 29250)) {
                 dueFast = true;
-            } else if (g_cfg.recordGadgets && g_sess.arch && !g_sess.arch->projectiles.empty()) {
-                bool hasFlying = (g_sess.fastProjBurstUntilQpc > nowQpc);
-                if (!hasFlying) {
-                    for (const auto& pr : g_sess.arch->projectiles) {
-                        if (pr.active && pr.detonateMs < 0 && pr.kind != "lightstick") { hasFlying = true; break; }
-                    }
-                }
-                if (hasFlying && (g_sess.lastFastPollQpc == 0 || QpcUs(nowQpc - g_sess.lastFastPollQpc) >= 7500)) {
+            } else if (g_cfg.recordGadgets &&
+                       (g_sess.fastProjBurstUntilQpc > nowQpc || g_hasFlyingProjHint.load(std::memory_order_relaxed))) {
+                if (g_sess.lastFastPollQpc == 0 || QpcUs(nowQpc - g_sess.lastFastPollQpc) >= 7500) {
                     dueProjOnly = true;
                 }
             }
@@ -15795,6 +15880,10 @@ static void __attribute__((thiscall)) DetourLevelTick(ULevel* self, int32_t tick
 
     WinLockGuard slk(g_sessionLock);
     if (g_recShuttingDown.load(std::memory_order_acquire)) return;
+    if (g_sess.clockAnchored && g_sess.arch) {
+        g_sess.arch->profTicks += g_pendingProfTicks;
+    }
+    g_pendingProfTicks = 0;
     volatile uint32_t guardMark = 0;
     g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
     g_inRecorder = true;
@@ -15856,7 +15945,8 @@ static bool IsSwatUnitById(const std::string& uid) {
     if (uid.empty() || !g_sess.arch) return false;
     auto it = g_sess.unitIdxById.find(uid);
     if (it != g_sess.unitIdxById.end() && it->second < g_sess.arch->units.size()) {
-        return g_sess.arch->units[it->second].team == "swat";
+        const auto& u = g_sess.arch->units[it->second];
+        return u.team == "swat" && u.role != "ai_ally";
     }
     return false;
 }
@@ -16126,7 +16216,9 @@ static bool AttributeRoeOffender(
         const bool isShot = (it->type == "fire" || it->type == "gl_fire" || it->type == "taser");
         const bool isBlast = (it->type == "door_breach" && it->gadget == "c2") ||
                              (it->type == "grenade_detonate") || (it->type == "prop_explode");
-        if (!isShot && !isBlast) continue;
+        const bool isSuspectMelee = checkSuspectCloser && (it->type == "melee_hit" || it->type == "melee_taser") &&
+                                    !isSwatOrSniper(it->actorId);
+        if (!isShot && !isBlast && !isSuspectMelee) continue;
         const float score = eventDistToVictim(*it, isShot);
         if (isSwatOrSniper(it->actorId)) {
             if (score < bestScore) {
@@ -16573,6 +16665,13 @@ struct PeNameCacheEntry {
 
 static PeNameCacheEntry g_peNameCache[512];
 
+static void ClearPeNameCache() noexcept {
+    for (auto& e : g_peNameCache) {
+        e.nameIdx = -1;
+        e.hookId = PeHookId::Ignore;
+    }
+}
+
 static PeHookId ClassifyPeFunctionNameW(const wchar_t* fnW) noexcept {
     if (!fnW) return PeHookId::Ignore;
     const wchar_t c0 = fnW[0];
@@ -16668,13 +16767,20 @@ static PeHookId ClassifyPeFunctionNameW(const wchar_t* fnW) noexcept {
 
 static __attribute__((noinline)) PeHookId ClassifyAndCachePeFunction(UFunction* fn, int32_t fnNameIdx) {
     PeHookId hid = PeHookId::Ignore;
+    bool gotValidName = false;
+    volatile uint32_t guardMark = 0;
+    g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
     g_inRecorder = true;
-    GuardedRun("UObject::ProcessEventClassify", [&]() {
+    const bool ok = GuardedRun("UObject::ProcessEventClassify", [&]() {
         const wchar_t* fnW = SafeGetNameW(reinterpret_cast<const UObject*>(fn));
-        hid = ClassifyPeFunctionNameW(fnW);
+        if (fnW && fnW[0] != 0) {
+            gotValidName = true;
+            hid = ClassifyPeFunctionNameW(fnW);
+        }
     });
     g_inRecorder = false;
-    if (fnNameIdx > 0) {
+    g_inRecorderGuardEsp = 0;
+    if (ok && gotValidName && fnNameIdx > 0) {
         auto& slot = g_peNameCache[static_cast<uint32_t>(fnNameIdx) & 511u];
         slot.nameIdx = fnNameIdx;
         slot.hookId = hid;
@@ -16971,6 +17077,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                     g_sess.clockAnchored = false;
                     g_sess.lastGameModePtr = nullptr;
                     g_sess.lastGameModeNameIdx = -1;
+                    ++g_roundCacheEpoch;
+                    ClearAllReflectionCaches();
                 } else {
                     ActorArrayView av = DiscoverLevelActors(g_sess.level, g_sess.actorsArrayOff);
                     AActor* li = (av.data && av.count > 0) ? av.data[0] : nullptr;
@@ -17545,8 +17653,19 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                 if (ulsIt != g_sess.unitLast.end() && ulsIt->second.hasSample) {
                     const uint32_t pFlags = ulsIt->second.flags;
                     if ((pFlags & 1u) == 0 || (pFlags & (4u | 8u)) != 0) return;
-                    if (g_sess.lastLevelTimeSec > 0.01f) {
-                        ulsIt->second.lastComplyTimerStart = g_sess.lastLevelTimeSec;
+                    float liveTs = g_sess.lastLevelTimeSec;
+                    if (IsValidPtr(g_sess.lastLevelInfo) && g_fnGetClass) {
+                        UClass* licls = g_fnGetClass(reinterpret_cast<const UObject*>(g_sess.lastLevelInfo));
+                        if (IsValidPtr(licls)) {
+                            const auto& lico = GetClassOffsets(licls);
+                            if (lico.offTimeSeconds >= 0) {
+                                const float tsNow = ReadFloat(g_sess.lastLevelInfo, lico.offTimeSeconds);
+                                if (std::isfinite(tsNow) && tsNow > 0.01f) liveTs = tsNow;
+                            }
+                        }
+                    }
+                    if (liveTs > 0.01f) {
+                        ulsIt->second.lastComplyTimerStart = liveTs;
                     }
                 }
                 UClass* pcls = g_fnGetClass(reinterpret_cast<const UObject*>(pawn));
@@ -17588,7 +17707,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                         const float dy = uls.y - eyePos.Y;
                         const float dz = (uls.z + 32.0f) - eyePos.Z;
                         const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                        if (dist < 4.0f || dist > 820.0f) continue;
+                        if (dist < 4.0f || dist > 2000.0f) continue;
 
                         const bool isArrested = ((uls.flags & 4u) != 0);
                         if (isArrested) {
@@ -17619,8 +17738,12 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                         }
                     }
 
-                    // Suppress taunt / reassurance voicelines on already-arrested units when no active target is in LOS
+                    // Suppress taunt / reassurance voicelines on already-arrested units when no active target is in LOS,
+                    // and hold back SampleWorldTick's ComplianceTimer fallback for 250ms so it doesn't leak the suppressed taunt!
                     if (!anyArmedInLos && !IsValidPtr(bestTargetPawn) && aimingAtArrested) {
+                        if (ulsIt != g_sess.unitLast.end()) {
+                            ulsIt->second.lastComplySuppressUntilMs = tMs + 250;
+                        }
                         return;
                     }
                     EmitOfficerShout(pawn, bestTargetPawn, anyArmedInLos, tMs);
@@ -17751,7 +17874,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
     //     - TripleBatonProjectile & launched GL grenades -> direct-hit attribution!
     if (isTouch) {
         const auto& pco = GetClassOffsets(objCls);
-        if (pco.isVipGoal && !g_sess.vipExtractEmitted) {
+        if (pco.isVipGoal && !g_sess.vipExtractEmitted &&
+            g_sess.mpEndTailStartQpc == 0 && !g_sess.spEndTriggeredByProcEv) {
             AActor* other = readFirstParmActor();
             if (IsValidPtr(other) && g_fnGetClass) {
                 UClass* ocls = g_fnGetClass(reinterpret_cast<const UObject*>(other));
@@ -17784,7 +17908,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             }
             return;
         }
-        if (pco.isItemGoal && !g_sess.briefcaseGoalEmitted) {
+        if (pco.isItemGoal && !g_sess.briefcaseGoalEmitted &&
+            g_sess.mpEndTailStartQpc == 0 && !g_sess.spEndTriggeredByProcEv) {
             AActor* other = readFirstParmActor();
             if (IsValidPtr(other) && g_fnGetClass) {
                 UClass* ocls = g_fnGetClass(reinterpret_cast<const UObject*>(other));
@@ -17792,8 +17917,9 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                     const auto& oco = GetClassOffsets(ocls);
                     if (oco.isSwatPlayer) {
                         const std::string uid = LookupActorUnitId(other);
-                        const bool hasItem = (oco.offHasItem >= 0 && oco.maskHasItem && ReadBoolProp(other, oco.offHasItem, oco.maskHasItem)) ||
-                                             (!uid.empty() && uid == g_sess.briefcaseHolderId);
+                        const bool hasItem = (oco.offHasItem >= 0 && oco.maskHasItem != 0)
+                            ? ReadBoolProp(other, oco.offHasItem, oco.maskHasItem)
+                            : (!uid.empty() && uid == g_sess.briefcaseHolderId);
                         const int32_t hp = (oco.offHealth >= 0) ? ReadInt32(other, oco.offHealth) : 100;
                         const bool isArr = (oco.offArrested >= 0 && oco.maskArrested && ReadBoolProp(other, oco.offArrested, oco.maskArrested));
                         const bool isIncap = (oco.offIsIncapacitated >= 0 && oco.maskIsIncapacitated && ReadBoolProp(other, oco.offIsIncapacitated, oco.maskIsIncapacitated));
@@ -18041,12 +18167,39 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
                 }
             }
             if (matchedProp) {
+                // Skip if UE2 Reaction_DamageRadius::Execute() is about to early-return on same-tick LastExecuteTime!
+                if (co.offReactionLastExec >= 0) {
+                    const float lex = ReadFloat(self, co.offReactionLastExec);
+                    float liveTs = g_sess.lastLevelTimeSec;
+                    if (IsValidPtr(g_sess.lastLevelInfo) && g_fnGetClass) {
+                        UClass* licls = g_fnGetClass(reinterpret_cast<const UObject*>(g_sess.lastLevelInfo));
+                        if (IsValidPtr(licls)) {
+                            const auto& lico = GetClassOffsets(licls);
+                            if (lico.offTimeSeconds >= 0) {
+                                const float tsNow = ReadFloat(g_sess.lastLevelInfo, lico.offTimeSeconds);
+                                if (std::isfinite(tsNow) && tsNow > 0.01f) liveTs = tsNow;
+                            }
+                        }
+                    }
+                    if (liveTs > 0.01f && lex > 0.01f && std::fabs(lex - liveTs) < 0.002f) {
+                        return;
+                    }
+                }
+                // If DamageAlternateOrigin is set, defer to PollLiveTrapsAndZonesFast which resolves DamageSource's exact alternate origin!
+                if (co.offReactionAltOrigin >= 0 && ReadInt32(self, co.offReactionAltOrigin) != 0) {
+                    return;
+                }
                 matchedProp->exploded = true;
                 ReplayEvent pev{};
                 pev.tMs = tMs;
                 pev.type = "prop_explode";
                 pev.targetId = matchedProp->id;
-                if (co.offReactionInstigator >= 0) {
+                // Execute(Actor Owner, Actor Other): read real instigator from parms[1] (Other) BEFORE fallback to DamageInstigator!
+                if (IsValidPtr(parms) && IsReadableRange(parms, sizeof(void*) * 2)) {
+                    AActor* otherArg = reinterpret_cast<AActor* const*>(parms)[1];
+                    if (IsValidPtr(otherArg)) pev.actorId = LookupActorUnitId(otherArg);
+                }
+                if (pev.actorId.empty() && co.offReactionInstigator >= 0) {
                     AActor* inst = static_cast<AActor*>(ReadPtr(self, co.offReactionInstigator));
                     pev.actorId = LookupActorUnitId(inst);
                 }
@@ -18203,7 +18356,8 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             pBfEnd = &bfEnd;
         }
         std::vector<FVector> rawImpacts;
-        ReplayEvent fev = BuildFireEvent(g_sess.level, owner, oco, actorId, loc, yawDeg, self, wco, wepName, effGadget, tMs, pBfStart, pBfEnd, &rawImpacts);
+        bool pairedEarlyCloud = false;
+        ReplayEvent fev = BuildFireEvent(g_sess.level, owner, oco, actorId, loc, yawDeg, self, wco, wepName, effGadget, tMs, pBfStart, pBfEnd, &rawImpacts, nullptr, nullptr, &pairedEarlyCloud);
         if (!fev.type.empty()) {
             g_sess.lastFireEventMs[actorId] = tMs;
             g_sess.lastPeFireTickSeq[actorId] = g_levelTickSeq;
@@ -18211,7 +18365,7 @@ static void HandleProcessEventInstant(UObject* self, UFunction* fn, void* parms,
             const bool isPb = (fev.type == "pepper_ball");
             RecordNonLethalShotIfNeeded(tMs, actorId, self, wco, wepName, effGadget, fev, rawImpacts);
             g_sess.arch->events.push_back(std::move(fev));
-            if (isPb) {
+            if (isPb && !pairedEarlyCloud) {
                 auto& q = g_sess.pendingPepperFireIdx[actorId];
                 q.push_back(evIdx);
                 while (q.size() > 24) q.pop_front();
@@ -18286,20 +18440,25 @@ static int32_t __attribute__((thiscall)) DetourFarMoveActor(
         : 0;
     if (bTest == 0 && !g_inRecorder && !g_recShuttingDown.load(std::memory_order_acquire) &&
         g_breakerState.load(std::memory_order_acquire) == kBreakerClosed &&
-        g_sess.arch && g_sess.clockAnchored && self == g_sess.level) {
-        volatile uint32_t guardMark = 0;
-        g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
-        g_inRecorder = true;
-        GuardedRun("ULevel::FarMoveActor", [&]() {
-            HandleFarMoveActorAmmo(actor, destX, destY, destZ);
-        });
-        g_inRecorder = false;
-        g_inRecorderGuardEsp = 0;
+        g_sess.clockAnchored && self == g_sess.level) {
+        WinLockGuard slk(g_sessionLock);
+        if (!g_recShuttingDown.load(std::memory_order_acquire) && g_sess.arch && g_sess.clockAnchored) {
+            volatile uint32_t guardMark = 0;
+            g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
+            g_inRecorder = true;
+            GuardedRun("ULevel::FarMoveActor", [&]() {
+                HandleFarMoveActorAmmo(actor, destX, destY, destZ);
+            });
+            g_inRecorder = false;
+            g_inRecorderGuardEsp = 0;
+        }
     }
     return ret;
 }
 
 static __attribute__((noinline)) void RunProcessEventPreInstant(UObject* self, UFunction* fn, void* parms, PeHookId hookId) {
+    WinLockGuard slk(g_sessionLock);
+    if (g_recShuttingDown.load(std::memory_order_acquire)) return;
     volatile uint32_t guardMark = 0;
     g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
     g_inRecorder = true;
@@ -18312,15 +18471,19 @@ static __attribute__((noinline)) void RunProcessEventPreInstant(UObject* self, U
 
 static __attribute__((noinline)) void DetourProcessEventPostDoorRpc(UObject* self, UFunction* fn, void* parms, void* result) {
     PendingDoorRpcSnap pendingDoorRpc{};
-    if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
-        volatile uint32_t guardMark = 0;
-        g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
-        g_inRecorder = true;
-        GuardedRun("UObject::ProcessEvent", [&]() {
-            HandleProcessEventInstant(self, fn, parms, PeHookId::DoorRpc, nullptr, &pendingDoorRpc);
-        });
-        g_inRecorder = false;
-        g_inRecorderGuardEsp = 0;
+    if (!g_inRecorder && !g_recShuttingDown.load(std::memory_order_acquire) &&
+        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed) {
+        WinLockGuard slk(g_sessionLock);
+        if (!g_recShuttingDown.load(std::memory_order_acquire) && g_sess.arch) {
+            volatile uint32_t guardMark = 0;
+            g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
+            g_inRecorder = true;
+            GuardedRun("UObject::ProcessEvent", [&]() {
+                HandleProcessEventInstant(self, fn, parms, PeHookId::DoorRpc, nullptr, &pendingDoorRpc);
+            });
+            g_inRecorder = false;
+            g_inRecorderGuardEsp = 0;
+        }
     }
     AActor* prevDoorRpcPawn = g_activeDoorRpcPawn;
     if (pendingDoorRpc.active) {
@@ -18335,44 +18498,52 @@ static __attribute__((noinline)) void DetourProcessEventPostDoorRpc(UObject* sel
         g_activeDoorRpcPawn = prevDoorRpcPawn;
     }
     if (pendingDoorRpc.active && pendingDoorRpc.nearCount > 0 && !g_inRecorder &&
-        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {
-        volatile uint32_t guardMark = 0;
-        g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
-        g_inRecorder = true;
-        GuardedRun("UObject::ProcessEventPostDoorRpc", [&]() {
-            if (!g_fnGetClass) return;
-            for (int i = 0; i < pendingDoorRpc.nearCount; ++i) {
-                const auto& slot = pendingDoorRpc.nearDoors[i];
-                if (!IsValidPtr(slot.ptr) || !IsReadableRange(slot.ptr, 0x28)) continue;
-                if (ReadInt32(slot.ptr, 0x20) != slot.nameIdx) continue;
-                UClass* dcls = g_fnGetClass(reinterpret_cast<const UObject*>(slot.ptr));
-                if (!IsValidPtr(dcls)) continue;
-                const auto& dco = GetClassOffsets(dcls);
-                if (!dco.isDoor) continue;
-                const uint8_t curP = (dco.offDoorCurPos >= 0) ? ReadByte(slot.ptr, dco.offDoorCurPos) : 0u;
-                const uint8_t pendP = (dco.offDoorPendPos >= 0) ? ReadByte(slot.ptr, dco.offDoorPendPos) : 0u;
-                const uint8_t desP = (dco.offDoorDesPos >= 0) ? ReadByte(slot.ptr, dco.offDoorDesPos) : 0u;
-                if (curP != slot.curPos || pendP != slot.pendPos || desP != slot.desPos) {
-                    g_sess.pendingDoorInteract[slot.ptr] = {pendingDoorRpc.tMs, slot.nameIdx, pendingDoorRpc.actorId};
+        !g_recShuttingDown.load(std::memory_order_acquire) &&
+        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed) {
+        WinLockGuard slk(g_sessionLock);
+        if (!g_recShuttingDown.load(std::memory_order_acquire) && g_sess.arch && !IsCurrentLevelChanging()) {
+            volatile uint32_t guardMark = 0;
+            g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
+            g_inRecorder = true;
+            GuardedRun("UObject::ProcessEventPostDoorRpc", [&]() {
+                if (!g_fnGetClass) return;
+                for (int i = 0; i < pendingDoorRpc.nearCount; ++i) {
+                    const auto& slot = pendingDoorRpc.nearDoors[i];
+                    if (!IsValidPtr(slot.ptr) || !IsReadableRange(slot.ptr, 0x28)) continue;
+                    if (ReadInt32(slot.ptr, 0x20) != slot.nameIdx) continue;
+                    UClass* dcls = g_fnGetClass(reinterpret_cast<const UObject*>(slot.ptr));
+                    if (!IsValidPtr(dcls)) continue;
+                    const auto& dco = GetClassOffsets(dcls);
+                    if (!dco.isDoor) continue;
+                    const uint8_t curP = (dco.offDoorCurPos >= 0) ? ReadByte(slot.ptr, dco.offDoorCurPos) : 0u;
+                    const uint8_t pendP = (dco.offDoorPendPos >= 0) ? ReadByte(slot.ptr, dco.offDoorPendPos) : 0u;
+                    const uint8_t desP = (dco.offDoorDesPos >= 0) ? ReadByte(slot.ptr, dco.offDoorDesPos) : 0u;
+                    if (curP != slot.curPos || pendP != slot.pendPos || desP != slot.desPos) {
+                        g_sess.pendingDoorInteract[slot.ptr] = {pendingDoorRpc.tMs, slot.nameIdx, pendingDoorRpc.actorId};
+                    }
                 }
-            }
-        });
-        g_inRecorder = false;
-        g_inRecorderGuardEsp = 0;
+            });
+            g_inRecorder = false;
+            g_inRecorderGuardEsp = 0;
+        }
     }
 }
 
 static __attribute__((noinline)) void DetourProcessEventPostTraceFire(UObject* self, UFunction* fn, void* parms, void* result) {
     PendingTraceFire pendingTrace{};
-    if (!g_inRecorder && g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch) {
-        volatile uint32_t guardMark = 0;
-        g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
-        g_inRecorder = true;
-        GuardedRun("UObject::ProcessEvent", [&]() {
-            HandleProcessEventInstant(self, fn, parms, PeHookId::TraceFire, &pendingTrace, nullptr);
-        });
-        g_inRecorder = false;
-        g_inRecorderGuardEsp = 0;
+    if (!g_inRecorder && !g_recShuttingDown.load(std::memory_order_acquire) &&
+        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed) {
+        WinLockGuard slk(g_sessionLock);
+        if (!g_recShuttingDown.load(std::memory_order_acquire) && g_sess.arch) {
+            volatile uint32_t guardMark = 0;
+            g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
+            g_inRecorder = true;
+            GuardedRun("UObject::ProcessEvent", [&]() {
+                HandleProcessEventInstant(self, fn, parms, PeHookId::TraceFire, &pendingTrace, nullptr);
+            });
+            g_inRecorder = false;
+            g_inRecorderGuardEsp = 0;
+        }
     }
     const bool trackTaserCap = (pendingTrace.active && pendingTrace.isTaser);
     if (trackTaserCap) {
@@ -18389,7 +18560,10 @@ static __attribute__((noinline)) void DetourProcessEventPostTraceFire(UObject* s
         if (g_activeTaserCaptureDepth == 0) g_activeTaserVictim = nullptr;
     }
     if (pendingTrace.active && !g_inRecorder &&
-        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed && g_sess.arch && !IsCurrentLevelChanging()) {
+        !g_recShuttingDown.load(std::memory_order_acquire) &&
+        g_breakerState.load(std::memory_order_acquire) == kBreakerClosed) {
+        WinLockGuard slk(g_sessionLock);
+        if (g_recShuttingDown.load(std::memory_order_acquire) || !g_sess.arch || IsCurrentLevelChanging()) return;
         volatile uint32_t guardMark = 0;
         g_inRecorderGuardEsp = reinterpret_cast<uintptr_t>(&guardMark);
         g_inRecorder = true;
@@ -18476,12 +18650,13 @@ static __attribute__((noinline)) void DetourProcessEventPostTraceFire(UObject* s
             }
 
             std::vector<FVector> rawImpacts;
+            bool pairedEarlyCloud = false;
             ReplayEvent fev = BuildFireEvent(
                 g_sess.level, pendingTrace.owner, oco, pendingTrace.actorId,
                 pendingTrace.loc, pendingTrace.yawDeg, pendingTrace.wepObj, wco,
                 pendingTrace.wepName, pendingTrace.effGadget, pendingTrace.tMs,
                 nullptr, nullptr, &rawImpacts,
-                hasAuthHit ? &authHit : nullptr, capturedTaserVictim);
+                hasAuthHit ? &authHit : nullptr, capturedTaserVictim, &pairedEarlyCloud);
             if (!fev.type.empty()) {
                 g_sess.lastFireEventMs[pendingTrace.actorId] = pendingTrace.tMs;
                 g_sess.lastPeFireTickSeq[pendingTrace.actorId] = g_levelTickSeq;
@@ -18491,7 +18666,7 @@ static __attribute__((noinline)) void DetourProcessEventPostTraceFire(UObject* s
                                             pendingTrace.wepObj, wco, pendingTrace.wepName,
                                             pendingTrace.effGadget, fev, rawImpacts);
                 g_sess.arch->events.push_back(std::move(fev));
-                if (isPb) {
+                if (isPb && !pairedEarlyCloud) {
                     auto& q = g_sess.pendingPepperFireIdx[pendingTrace.actorId];
                     q.push_back(evIdx);
                     while (q.size() > 24) q.pop_front();
@@ -18731,6 +18906,7 @@ bool TryInstallRecorderHooks() {
         }
     }
 
+    g_everInitialized.store(true, std::memory_order_release);
     g_hooksInstalled.store(true, std::memory_order_release);
     RecLog("Swat4ReplayRec (msimg32.dll) active: Instance='%s' ServerTag='%s' WorkDir='%s' DllDir='%s' Hz=%.1f Suspects=%d Hostages=%d Officers=%d Gadgets=%d Loadouts=%d SingleLineCheck=%p PointRegion=%p RwoSameZone=%d FlashIndoorRad=%d FarMoveActor=%p SmCycleGuard=%d/3(mask=0x%X off=0x%X depth=%d visits=%d) VEH=%p",
            WideToUtf8(g_cfg.instanceKey).c_str(), WideToUtf8(g_cfg.serverTag).c_str(),
@@ -18752,42 +18928,48 @@ void FlushActiveRoundOnExit() {
     // Called from DllMain(DLL_PROCESS_DETACH, lpReserved != nullptr) UNDER OS Loader Lock!
     // Never block on CRITICAL_SECTIONs that may have been held by terminated worker threads!
     g_recShuttingDown.store(true, std::memory_order_release);
+    if (!g_everInitialized.load(std::memory_order_acquire)) return;
     if (g_exitFlushDone.exchange(true, std::memory_order_acq_rel)) return;
 
-    if (!g_sessionLock.TryLock()) return;
-    std::unique_ptr<RoundArchive> activeArch;
-    if (g_sess.arch) {
-        g_sess.arch->durationMs = CurRoundMs();
-        if (g_sess.clockAnchored &&
-            (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv)) {
-            AppendRoundEndEventIfMissing(*g_sess.arch, g_sess.arch->durationMs);
-        }
-        if (g_sess.clockAnchored &&
-            g_sess.arch->durationMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
-            !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
-            activeArch = std::move(g_sess.arch);
-        } else {
-            g_sess.arch.reset();
-        }
+    std::deque<std::unique_ptr<RoundArchive>> pendingQueued;
+    if (g_writeQueueLock.TryLock()) {
+        pendingQueued.swap(g_writeQueue);
+        g_writeQueueLock.Unlock();
     }
-    ResetRoundEndTailState();
-    g_sessionLock.Unlock();
+
+    std::unique_ptr<RoundArchive> activeArch;
+    if (g_sessionLock.TryLock()) {
+        if (g_sess.arch) {
+            g_sess.arch->durationMs = CurRoundMs();
+            if (g_sess.clockAnchored &&
+                (g_sess.mpEndTailStartQpc != 0 || g_sess.spEndTriggeredByProcEv)) {
+                AppendRoundEndEventIfMissing(*g_sess.arch, g_sess.arch->durationMs);
+            }
+            if (g_sess.clockAnchored &&
+                g_sess.arch->durationMs >= static_cast<int32_t>(g_cfg.minRoundDurationSec * 1000.0f) &&
+                !g_sess.arch->units.empty() && g_sess.arch->frames.size() >= 2) {
+                activeArch = std::move(g_sess.arch);
+            } else {
+                g_sess.arch.reset();
+            }
+        }
+        ResetRoundEndTailState();
+        g_sessionLock.Unlock();
+    }
 
     // Only write if health/log locks are uncontended (prevents Loader-Lock deadlock if ExitProcess killed g_writerThread!)
     if (g_healthLock.TryLock()) {
         g_health.recording = false;
         g_health.stopped = true;
         g_healthLock.Unlock();
-        if (activeArch && g_logLock.TryLock()) {
-            g_logLock.Unlock();
-            if (activeArch->events.size() > 1) {
-                std::stable_sort(activeArch->events.begin(), activeArch->events.end(),
-                                 [](const ReplayEvent& a, const ReplayEvent& b) { return a.tMs < b.tMs; });
-            }
-            WriteRoundJsonToDisk(*activeArch);
-        }
         if (g_logLock.TryLock()) {
             g_logLock.Unlock();
+            for (auto& qa : pendingQueued) {
+                if (qa) WriteRoundJsonToDisk(*qa);
+            }
+            if (activeArch) {
+                WriteRoundJsonToDisk(*activeArch);
+            }
             WriteHealthJsonToDisk();
             CloseLog();
         }

@@ -1641,7 +1641,7 @@ body.s4r-theater-active .site-footer {
 
   /* Uncluttered mobile map HUD */
   .s4r-app .info-chip { display: none; }
-  .s4r-app .hud-float-tl { top: 8px; left: 8px; gap: 5px; }
+  .s4r-app .hud-float-tl { top: 8px; left: 8px; gap: 5px; z-index: 15; }
   .s4r-app .floor-bar { flex-wrap: wrap; gap: 4px; max-width: calc(100vw - 32px); }
   .s4r-app .floor-btn { padding: 4px 8px; font-size: 11px; }
   .s4r-app .hud-float-tr-stack {
@@ -1655,14 +1655,17 @@ body.s4r-theater-active .site-footer {
     max-width: min(230px, 68vw);
     padding: 6px 8px;
     font-size: 10.5px;
+    flex-shrink: 1;
+    min-height: 0;
   }
   .s4r-app .hud-float-tr.collapsed {
     max-width: calc(100vw - 16px);
     width: fit-content;
     padding: 4px 8px;
+    flex-shrink: 0;
   }
   .s4r-app .hud-float-tr .obj-list {
-    max-height: 34vh;
+    max-height: 24vh;
   }
   .s4r-app .unit-inspector {
     width: min(300px, calc(100vw - 36px));
@@ -1750,6 +1753,9 @@ body.s4r-theater-active .site-footer {
   .s4r-app .p-track-btn { display: inline-flex; align-items: center; }
 }
 @media (max-width: 420px) {
+  .s4r-app .hud-float-tr.collapsed { padding: 3px 6px; }
+  .s4r-app .hud-float-tr.collapsed .obj-hdr { font-size: 9.5px; gap: 4px; }
+  .s4r-app .hud-float-tr.collapsed .obj-hdr-left { gap: 4px; }
   .s4r-app .controls { padding: 6px 8px 7px; }
   .s4r-app .ctrl-left { gap: 3px; }
   .s4r-app #btnPlay { min-width: 46px !important; padding: 4px 6px; font-size: 11px; }
